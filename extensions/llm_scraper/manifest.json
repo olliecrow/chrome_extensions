@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Webpage Scraper",
+  "version": "2.1.0",
+  "minimum_chrome_version": "116",
+  "description": "Scrapes webpage content into a Markdown file for data analysis",
+  "permissions": [
+    "activeTab",
+    "downloads",
+    "offscreen",
+    "scripting"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "src/background/index.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "src/popup/popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'"
+  }
+}

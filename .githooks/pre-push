@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+zero_sha="0000000000000000000000000000000000000000"
+zero_sha256="0000000000000000000000000000000000000000000000000000000000000000"
+
+while IFS=' ' read -r _local_ref local_sha _remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  if [ "$local_sha" = "$zero_sha" ] || [ "$local_sha" = "$zero_sha256" ]; then
+    continue
+  fi
+  if [ "$remote_sha" = "$zero_sha" ] || [ "$remote_sha" = "$zero_sha256" ] || ! git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    range="$local_sha"
+  else
+    range="${remote_sha}..${local_sha}"
+  fi
+  node "$repo_root/tools/hygiene.mjs" --range "$range"
+done

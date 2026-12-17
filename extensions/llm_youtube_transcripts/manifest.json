@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "120",
+  "name": "YouTube Transcript Copier",
+  "version": "2.2.2",
+  "description": "Export YouTube transcripts as Markdown files or copy them to the clipboard.",
+
+  "permissions": [
+    "scripting",
+    "contextMenus"
+  ],
+
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  },
+
+  "host_permissions": [
+    "https://youtube.com/*",
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://youtu.be/*"
+  ],
+
+  "background": {
+    "service_worker": "background.js"
+  },
+
+  "action": {
+    "default_title": "Click to export all YouTube tab transcripts as Markdown files",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+
+  "commands": {
+    "export-current": {
+      "description": "Export current YouTube tab transcript (Markdown)"
+    },
+    "copy-current": {
+      "description": "Copy current YouTube tab transcript to clipboard"
+    },
+    "export-all": {
+      "description": "Export all open YouTube tab transcripts"
+    }
+  },
+
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
