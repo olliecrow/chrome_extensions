@@ -1,4 +1,4 @@
-# Webpage Scraper Chrome Extension
+# Webpage to Markdown Scraper Chrome Extension
 
 Save the current page or a limited set of pages on the same site as one Markdown file. Page text stays in the browser.
 
@@ -41,7 +41,7 @@ The Markdown file contains these items.
 
 Static fetches capture HTML and `text/plain` responses using the response charset. A leading byte-order mark overrides that charset. HTTP 4xx/5xx responses are recorded as failures and skipped, except HTTP 403 and 406 which fall back to opening a background tab. Pages with no Content-Type use a tab. A page with no response charset uses a tab when its meta charset is invalid or names an encoding other than the one used to read the body. Hash routes keep their query and wait 600 ms after load for rendering. Pages that render later can still save incomplete text.
 
-Download names use safe characters. A filename rejection retries the same captured file as `scraped-pages.md`.
+Download names use safe characters. If the first part of the domain is a reserved Windows device name, the extension adds a leading underscore. A filename rejection retries the same captured file as `scraped-pages.md`.
 
 ## Testing
 

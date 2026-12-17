@@ -1,0 +1,36 @@
+:root {
+  color-scheme: light dark;
+  --text: #111827;
+  --muted: #4b5563;
+  --background: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --background: #1f2937;
+  }
+}
+
+body {
+  margin: 0;
+  padding: 14px 16px;
+  min-width: 220px;
+  max-width: 320px;
+  background: var(--background);
+  color: var(--text);
+  font:
+    14px/1.4 system-ui,
+    sans-serif;
+}
+
+p {
+  margin: 0;
+}
+
+#notice {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}

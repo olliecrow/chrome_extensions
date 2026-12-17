@@ -14,14 +14,39 @@ const extensionNames = fs
   .map((entry) => entry.name)
   .sort();
 
-const iconFiles = (icons) => (typeof icons === 'string' ? [icons] : Object.values(icons ?? {}));
+async function checkIcons(page, dir, manifest) {
+  const checked = new Set();
+  for (const [field, icons] of [
+    ['icons', manifest.icons],
+    ['action.default_icon', manifest.action?.default_icon],
+  ]) {
+    for (const size of [16, 32, 48, 128]) {
+      expect(icons?.[size], `${field}[${size}]`).toEqual(expect.any(String));
+    }
+    for (const [size, file] of Object.entries(icons)) {
+      const label = `${size}x${size} ${file}`;
+      if (checked.has(label)) {
+        continue;
+      }
+      const png = fs.readFileSync(path.join(dir, file));
+      expect(png.subarray(0, 8).toString('hex'), label).toBe('89504e470d0a1a0a');
+      expect(png.subarray(-12).toString('hex'), label).toBe('0000000049454e44ae426082');
+      const dimensions = await page.evaluate(async (data) => {
+        const image = new globalThis.Image();
+        image.src = `data:image/png;base64,${data}`;
+        await image.decode();
+        return [image.naturalWidth, image.naturalHeight];
+      }, png.toString('base64'));
+      expect(dimensions, label).toEqual([Number(size), Number(size)]);
+      checked.add(label);
+    }
+  }
+}
 
 function referencedFiles(manifest) {
   return [
     manifest.background?.service_worker,
     manifest.action?.default_popup,
-    ...iconFiles(manifest.icons),
-    ...iconFiles(manifest.action?.default_icon),
     ...(manifest.content_scripts ?? []).flatMap((script) => [
       ...(script.js ?? []),
       ...(script.css ?? []),
@@ -38,7 +63,7 @@ for (const name of extensionNames) {
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
 
   test.describe(name, () => {
-    test('manifest is MV3 and every referenced file exists', () => {
+    test('manifest is MV3 and references existing scripts and popup files', () => {
       expect(manifest.manifest_version).toBe(3);
       const missing = referencedFiles(manifest).filter(
         (file) => !fs.existsSync(path.join(dir, file))
@@ -46,10 +71,11 @@ for (const name of extensionNames) {
       expect(missing, 'files named in manifest.json but missing on disk').toEqual([]);
     });
 
-    test('loads in Chromium without errors', async () => {
+    test('loads in Chromium without errors and declares correctly sized PNG icons', async () => {
       const ext = await launchExtension(name);
       try {
         expect(ext.id).toMatch(/^[a-p]{32}$/);
+        await checkIcons(ext.context.pages()[0], dir, manifest);
         if (manifest.background?.service_worker) {
           expect(ext.sw).toBeTruthy();
         }

@@ -7,6 +7,17 @@ const rootDir = path.resolve(import.meta.dirname, '..');
 const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
 
 describe('extension manifest', () => {
+  test('identifies the Markdown scraper and its toolbar icons', () => {
+    assert.equal(manifest.name, 'Webpage to Markdown Scraper');
+    assert.deepEqual(manifest.icons, {
+      16: 'icons/icon16.png',
+      32: 'icons/icon32.png',
+      48: 'icons/icon48.png',
+      128: 'icons/icon128.png',
+    });
+    assert.deepEqual(manifest.action.default_icon, manifest.icons);
+  });
+
   test('declares only the permissions used by the extension', () => {
     assert.equal(manifest.minimum_chrome_version, '116');
     assert.equal(

@@ -41,9 +41,9 @@ const PRIVATE_HOST_RE =
   /(?<![./\w-])([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:ts\.net|home\.arpa|local|lan|internal))\b(?!\.[A-Za-z_])/gi;
 const STORAGE_LOCAL_RE = /^(?:(?:chrome|browser)\.)?storage\.local$/i;
 const HOME_PATH_RES = [
-  /(?:^|[^A-Za-z0-9._-])\/(?:Users|home)\/([A-Za-z0-9._-]+)/g,
-  /\b[A-Za-z]:[/\\]+Users[/\\]+([A-Za-z0-9._-]+)/gi,
-  /(?:^|[^A-Za-z0-9._-])\/mnt\/[a-z]\/Users\/([A-Za-z0-9._-]*)?/gi,
+  /(?:^|[^\p{L}\p{N}._-])\/(?:Users|home)\/([^/\\\s"'`<>()[\]{},;:]+)/gu,
+  /\b[A-Za-z]:[/\\]+Users[/\\]+([^/\\\s"'`<>()[\]{},;:]+)/giu,
+  /(?:^|[^\p{L}\p{N}._-])\/mnt\/[a-z]\/Users\/([^/\\\s"'`<>()[\]{},;:]*)/giu,
 ];
 const SYS_PATH_RE = /(?:^|[^A-Za-z0-9._-])\/(?:root|var\/folders|private\/var)\//;
 const EMAIL_RE = /\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;

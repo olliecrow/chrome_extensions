@@ -72,6 +72,28 @@ export default [
     },
   },
   {
+    files: ['extensions/full_page_screenshot/**/*.{js,mjs}'],
+    languageOptions: {
+      ecmaVersion: 2025,
+      sourceType: 'module',
+      globals: {
+        ...globals.browser,
+        ...globals.webextensions,
+        chrome: 'readonly',
+      },
+    },
+    rules,
+  },
+  {
+    // Tests run in Node; callbacks passed to page or worker evaluate() run in the browser.
+    files: ['extensions/full_page_screenshot/test/**/*.{js,mjs}'],
+    languageOptions: {
+      globals: {
+        ...globals.node,
+      },
+    },
+  },
+  {
     files: ['tools/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 2024,

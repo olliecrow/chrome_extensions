@@ -2,7 +2,6 @@
 // Launches one unpacked MV3 extension in Playwright Chromium with offline
 // fixtures, log capture, and download capture. Import it from specs, or run it
 // directly as a CLI (see usage below).
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,10 +16,22 @@ const LOCAL_SCHEMES = ['chrome-extension:', 'data:', 'blob:', 'about:'];
 const OFFLINE_DNS = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Chrome derives an unpacked extension's ID from its absolute path.
-function unpackedExtensionId(dir) {
-  const hex = createHash('sha256').update(dir).digest('hex').slice(0, 32);
-  return [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+// A workerless extension has no worker URL. This profile loads only one unpacked extension.
+async function workerlessExtensionId(context, name) {
+  const page = await context.newPage();
+  try {
+    await page.goto('chrome://extensions/');
+    const id = await page.evaluate(async () => {
+      const extensions = await globalThis.chrome.developerPrivate.getExtensionsInfo();
+      return extensions.find((extension) => extension.location === 'UNPACKED')?.id;
+    });
+    if (!id) {
+      throw new Error(`${name}: unpacked extension not found`);
+    }
+    return id;
+  } finally {
+    await page.close();
+  }
 }
 
 // Copies the extension so the source tree stays untouched. grantHosts become
@@ -73,15 +84,15 @@ async function instrumentWorker(worker) {
  * @param {boolean} [options.headed] Show the browser window.
  * @param {string} [options.downloadsDir] Where downloads land (default: a temp dir).
  * @param {boolean} [options.clipboard] Grant clipboard read and write.
+ * @param {string[]} [options.args] Extra Chromium CLI arguments.
  */
 export async function launchExtension(name, options = {}) {
-  const { fixtures = {}, grantHosts = [], headed = false, clipboard = false } = options;
+  const { fixtures = {}, grantHosts = [], headed = false, clipboard = false, args = [] } = options;
   const sourceDir = path.join(EXTENSIONS_DIR, name);
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), `ext-${name}-`));
   const extDir = path.join(tempRoot, 'extension');
   const downloadsDir = options.downloadsDir ?? path.join(tempRoot, 'downloads');
   const manifest = await stageExtension(sourceDir, extDir, grantHosts);
-  const id = unpackedExtensionId(extDir);
   const logs = [];
   const errors = [];
   const blocked = [];
@@ -101,6 +112,7 @@ export async function launchExtension(name, options = {}) {
       OFFLINE_DNS,
       // Playwright does not attach to action popups; a second CDP client can (see openPopup).
       '--remote-debugging-port=0',
+      ...args,
     ],
   });
   let popupBrowser = null;
@@ -141,14 +153,16 @@ export async function launchExtension(name, options = {}) {
     }
 
     let sw = null;
-    const isOwnWorker = (worker) => worker.url().startsWith(`chrome-extension://${id}/`);
+    // Only the staged extension is enabled. On restart, keep tracking that same worker URL.
+    const isOwnWorker = (worker) =>
+      sw ? worker.url() === sw.url() : worker.url().startsWith('chrome-extension://');
     const adoptWorker = async (worker) => {
       sw = worker;
       worker.on('console', (msg) => record('service-worker', msg.type(), msg.text()));
       await instrumentWorker(worker);
     };
-    context.on('serviceworker', (worker) => isOwnWorker(worker) && adoptWorker(worker));
     if (manifest.background?.service_worker) {
+      context.on('serviceworker', (worker) => isOwnWorker(worker) && adoptWorker(worker));
       const worker =
         context.serviceWorkers().find(isOwnWorker) ??
         (await context
@@ -162,6 +176,7 @@ export async function launchExtension(name, options = {}) {
       }
     }
 
+    const id = sw ? new URL(sw.url()).hostname : await workerlessExtensionId(context, name);
     const url = (file = '') => `chrome-extension://${id}/${file.replace(/^\//, '')}`;
     return {
       context,

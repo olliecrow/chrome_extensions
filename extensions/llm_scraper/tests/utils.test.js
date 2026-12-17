@@ -258,6 +258,25 @@ describe('Filename Generation', () => {
     assert.match(generateFilename(''), /^scraped-pages_/);
   });
 
+  test('prefixes Windows device names only in the first domain component', () => {
+    for (const domain of [
+      'con.example',
+      'PrN',
+      'AUX.org',
+      'nul.example',
+      'com1.example',
+      'COM9.net',
+      'Lpt1.net',
+      'lpt9.example',
+    ]) {
+      assert.ok(generateFilename(domain).startsWith(`_${domain}_`), domain);
+    }
+    for (const domain of ['example.con', 'console.org', 'com0.example', 'lpt10.example']) {
+      assert.ok(generateFilename(domain).startsWith(`${domain}_`), domain);
+    }
+    assert.match(generateFilename('..CON.example'), /^_CON\.example_/);
+  });
+
   test('generates filename with domain and timestamp', () => {
     const domain = 'example.com';
     const filename = generateFilename(domain);

@@ -435,15 +435,15 @@
       .replace(/[\x00-\x1F\x7F-\x9F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
       .replace(/[<>:"/\\|?*]/g, '-')
       .replace(/[-\s]+/g, '-')
-      .replace(/^[.-]+|[.-]+$/g, '');
+      .replace(/^[.-]+|[.-]+$/g, '')
+      .replace(/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?=\.|$)/i, '$1_');
 
-    const truncated = Array.from(stripped)
-      .slice(0, 100)
-      .join('')
-      .replace(/[.-]+$/, '');
+    const title = Array.from(stripped).slice(0, 100).join('');
 
-    const clean = truncated || 'youtube-transcript';
-    return clean.replace(/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?=\.|$)/i, '$1_');
+    // Leave room for the prefix, timestamp, .md and .crdownload. encodeInto
+    // stops before the first code point that does not fit in the buffer.
+    const { read } = new TextEncoder().encodeInto(title, new Uint8Array(180));
+    return title.slice(0, read).toWellFormed().replace(/[.-]+$/, '') || 'youtube-transcript';
   }
 
   const api = Object.freeze({

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#4338ca"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <!-- Tall page that runs past the capture frame -->
+  <rect x="42" y="18" width="44" height="82" rx="6" fill="#ffffff"/>
+  <rect x="50" y="30" width="28" height="6" rx="3" fill="#93c5fd"/>
+  <rect x="50" y="44" width="20" height="6" rx="3" fill="#93c5fd"/>
+  <rect x="50" y="58" width="28" height="6" rx="3" fill="#93c5fd"/>
+  <!-- Capture frame corners -->
+  <g fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 40 V24 H38"/>
+    <path d="M90 24 H106 V40"/>
+    <path d="M22 88 V104 H38"/>
+    <path d="M90 104 H106 V88"/>
+  </g>
+  <!-- Down arrow: the capture continues below the viewport -->
+  <path d="M64 84 V110 M52 98 L64 110 L76 98" fill="none" stroke="#fde047" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

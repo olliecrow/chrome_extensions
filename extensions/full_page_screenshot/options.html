@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Full Page Screenshot options</title>
+    <link rel="stylesheet" href="options.css" />
+    <script type="module" src="options.js"></script>
+  </head>
+  <body>
+    <form id="settings">
+      <fieldset>
+        <legend>Toolbar button and keyboard shortcut</legend>
+        <label><input type="radio" name="defaultAction" value="copy" /> Copy full page</label>
+        <label
+          ><input type="radio" name="defaultAction" value="download" /> Download full page</label
+        >
+        <label>
+          <input type="radio" name="defaultAction" value="both" /> Copy and download full page
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Full-page resolution</legend>
+        <label>
+          <input type="radio" name="resolution" value="device" /> Full device pixels (sharpest)
+        </label>
+        <label>
+          <input type="radio" name="resolution" value="css" /> 1x (smaller files on high-DPI
+          screens)
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Feedback</legend>
+        <label>
+          <input type="checkbox" name="showToast" /> Show a short confirmation message on the page
+        </label>
+      </fieldset>
+    </form>
+
+    <section>
+      <h2>Keyboard shortcuts</h2>
+      <ul id="shortcuts"></ul>
+      <button type="button" id="change-shortcuts">Change shortcuts</button>
+    </section>
+
+    <p id="saved" role="status"></p>
+  </body>
+</html>

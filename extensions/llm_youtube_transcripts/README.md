@@ -68,7 +68,7 @@ No default key bindings are forced. To bind any command, open `chrome://extensio
 
 ## Output format
 
-Each export includes key metadata, then transcript text.
+Each export includes key metadata, then transcript text. The video title in the filename is limited to 100 Unicode code points and 180 UTF-8 bytes to leave space for the timestamp and download suffix.
 
 ```text
 Video Title

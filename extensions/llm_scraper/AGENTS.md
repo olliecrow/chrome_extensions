@@ -1,4 +1,4 @@
-# Webpage Scraper
+# Webpage to Markdown Scraper
 
 ## Purpose and layout
 

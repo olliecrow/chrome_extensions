@@ -19,8 +19,12 @@ const EXCLUDED_FILES = new Set([
   '.gitignore',
 ]);
 
-function isExcludedFile(name) {
-  return EXCLUDED_FILES.has(name) || /\.(?:zip|crx)$/i.test(name);
+function isExcludedFile(name, relDir) {
+  return (
+    EXCLUDED_FILES.has(name) ||
+    /\.(?:zip|crx)$/i.test(name) ||
+    (relDir === 'icons' && /\.svg$/i.test(name))
+  );
 }
 
 function collectFiles(baseDir, relDir = '') {
@@ -34,7 +38,7 @@ function collectFiles(baseDir, relDir = '') {
         files.push(...collectFiles(baseDir, relPath));
       }
     } else if (entry.isFile()) {
-      if (!isExcludedFile(entry.name)) {
+      if (!isExcludedFile(entry.name, relDir)) {
         files.push({
           name: relPath,
           data: fs.readFileSync(path.join(baseDir, relPath)),

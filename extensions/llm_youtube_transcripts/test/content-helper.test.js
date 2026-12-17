@@ -47,6 +47,7 @@ const contentScript = fs.readFileSync(path.join(__dirname, '..', 'content.js'), 
 
 const context = {
   AbortController,
+  TextEncoder,
   Blob,
   clearInterval,
   clearTimeout,
@@ -152,6 +153,31 @@ test('keeps filenames usable on common file systems', () => {
   const withSurrogate = `${'a'.repeat(99)}😀tail`;
   assert.equal(transcriptParser.sanitizeFilename(withSurrogate), `${'a'.repeat(99)}😀`);
   assert.equal(transcriptParser.sanitizeFilename(`${'a'.repeat(99)}.tail`), 'a'.repeat(99));
+});
+
+test('keeps download titles within character and UTF-8 byte limits', (t) => {
+  t.mock.method(context.document, 'createElement', () => ({ style: {}, click() {}, remove() {} }));
+  t.mock.method(context, 'setTimeout', callback => callback());
+
+  for (const [input, expected] of [
+    ['漢'.repeat(120), '漢'.repeat(60)],
+    ['😀'.repeat(120), '😀'.repeat(45)],
+    ['é'.repeat(120), 'é'.repeat(90)],
+    ['漢'.repeat(59) + '😀tail', '漢'.repeat(59)],
+    ['CON.' + 'a'.repeat(150), 'CON_.' + 'a'.repeat(95)],
+    ['CON.' + '漢'.repeat(90), 'CON_.' + '漢'.repeat(58)]
+  ]) {
+    const title = transcriptParser.sanitizeFilename(input);
+    assert.equal(title, expected);
+    assert.ok(Array.from(title).length <= 100);
+    assert.ok(Buffer.byteLength(title) <= 180);
+    const result = context.window.__testHooks.downloadAsMarkdown('body', input);
+    assert.equal(result.success, true);
+    assert.ok(result.filename.startsWith(`YouTube-${expected}-`));
+    const filename = `${result.filename}.crdownload`;
+    assert.ok(Buffer.byteLength(filename) <= 222);
+    assert.equal(Buffer.from(filename).toString('utf8'), filename);
+  }
 });
 
 test('extracts JSON blocks that contain braces inside strings', () => {

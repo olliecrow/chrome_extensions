@@ -33,6 +33,11 @@ test('personal-path rule catches machine paths and allows placeholders and web U
   const flagged = [
     ['', 'Users', 'alice', 'work'].join('/'),
     ['', 'home', 'alice', 'repo'].join('/'),
+    ['', 'Users', '李明', 'docs'].join('/'),
+    ['', 'home', 'useré', 'repo'].join('/'),
+    ['C:', 'Users', 'Мария', 'Desktop'].join('\\'),
+    ['', 'mnt', 'c', 'Users', '山田'].join('/'),
+    ['', 'home', 'user\u0301'].join('/'),
     ['', 'root', '.ssh', 'config'].join('/'),
     ['C:', 'Users', 'alice', 'Desktop'].join('\\'),
     ['C:', 'Users', 'alice', 'Desktop'].join('/'),
@@ -49,6 +54,9 @@ test('personal-path rule catches machine paths and allows placeholders and web U
   const allowed = [
     ['', 'Users', 'user', 'project'].join('/'),
     ['', 'Users', 'USER', 'project'].join('/'),
+    ['', 'mnt', 'c', 'Users', 'username', '資料'].join('/'),
+    ['C:', 'Users', 'user', '資料'].join('\\'),
+    `"${['', 'home', 'YOU'].join('/')}"`,
     ['', 'home', 'username', 'project'].join('/'),
     ['C:', 'Users', 'YOU', 'project'].join('\\'),
     `https://example.com/${['home', 'docs'].join('/')}`,

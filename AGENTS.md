@@ -2,7 +2,7 @@
 
 ## Layout
 
-- `extensions/<name>/` — Manifest V3 Chrome extensions (`llm_scraper`, `llm_youtube_transcripts`), each directly loadable via `chrome://extensions/`.
+- `extensions/<name>/` — Manifest V3 Chrome extensions (`llm_scraper`, `llm_youtube_transcripts`, `full_page_screenshot`), each directly loadable via `chrome://extensions/`. Each has its own `AGENTS.md`.
 - `tools/` — shared public-repo hygiene scanner (`hygiene.mjs`), release packager (`package-ext.mjs`), and Playwright extension harness (`ext-harness.mjs`, `smoke.spec.mjs`).
 - `.githooks/` — local `pre-commit` and `pre-push` hygiene hooks.
 - `.github/workflows/ci.yml` — CI workflow for hygiene, gitleaks, lint, unit tests, and E2E tests.
@@ -12,6 +12,7 @@
 - `npm ci --ignore-scripts` — install dev dependencies.
 - `npm run hooks` — configure `core.hooksPath` to `.githooks`.
 - `npm run check` — run hygiene, lint, unit tests, and Playwright E2E tests.
+- `npm run test:scraper`, `npm run test:youtube`, `npm run test:fullpage` — unit tests for one extension.
 - `npm run package [name]` — build clean release ZIPs in `dist/<name>-v<version>.zip` with root `LICENSE`.
 
 ## Browser Testing & Harness

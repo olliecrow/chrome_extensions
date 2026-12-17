@@ -290,6 +290,7 @@ export function generateFilename(domain) {
     .replace(/[^A-Za-z0-9.-]/g, '_')
     .replace(/\.{2,}/g, '.')
     .replace(/^[.-]+|[.-]+$/g, '')
+    .replace(/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?=\.|$)/i, '_$&')
     .slice(0, 180)
     .replace(/[.-]+$/g, '');
   return `${safeDomain || 'scraped-pages'}_${timestamp}.md`;
