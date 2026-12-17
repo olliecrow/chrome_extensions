@@ -1,7 +1,6 @@
-export function extractPageContent(
-  rootDocument = document,
-  pageUrl = rootDocument.location?.href || ''
-) {
+export function extractPageContent(source, sourceUrl, collectLinks = true) {
+  const rootDocument = source ?? document;
+  const pageUrl = sourceUrl ?? rootDocument.location?.href ?? '';
   const SKIP_TAGS = new Set([
     'SCRIPT',
     'STYLE',
@@ -112,11 +111,7 @@ export function extractPageContent(
         return '\n';
       }
     }
-    let out = '';
-    for (const child of node.childNodes || []) {
-      out += extractPreText(child);
-    }
-    return out;
+    return Array.from(node.childNodes || [], extractPreText).join('');
   }
 
   function detectCodeLanguage(preNode) {
@@ -175,38 +170,38 @@ export function extractPageContent(
     return out.join('\n');
   }
 
-  function serializeChildren(node, baseUrl, ctx) {
-    let out = '';
-    for (const child of node.childNodes || []) {
-      let part = serializeNode(child, baseUrl, ctx);
-      if (!part) {
-        continue;
-      }
-      if (child.nodeType === 3) {
-        if ((!out && !ctx.preserveLeading) || out.endsWith('\n')) {
-          part = part.replace(/^[ \t]+/, '');
-        } else if (out.endsWith(' ') && part.startsWith(' ')) {
-          part = part.replace(/^ +/, '');
-        }
-      } else if (out.endsWith(' ') && part.startsWith(' ')) {
-        part = part.replace(/^ +/, '');
-      }
-      out += part;
+  function appendChildText(parts, child, baseUrl, ctx) {
+    let part = serializeNode(child, baseUrl, ctx);
+    const last = parts.at(-1);
+    if (child.nodeType === 3 && ((!last && !ctx.preserveLeading) || last?.endsWith('\n'))) {
+      part = part.replace(/^[ \t]+/, '');
+    } else if (last?.endsWith(' ') && part.startsWith(' ')) {
+      part = part.replace(/^ +/, '');
     }
-    return out;
+    if (part) {
+      parts.push(part);
+    }
+  }
+
+  function serializeChildren(node, baseUrl, ctx) {
+    const parts = [];
+    for (const child of node.childNodes || []) {
+      appendChildText(parts, child, baseUrl, ctx);
+    }
+    return parts.join('');
   }
 
   function serializeListItem(liNode, marker, indent, baseUrl, ctx) {
     const inlineParts = [];
     const nestedLists = [];
-    let currentInline = '';
+    const currentInline = [];
 
     const flushInline = () => {
-      const cleaned = cleanupMarkdown(currentInline).trim();
+      const cleaned = cleanupMarkdown(currentInline.join('')).trim();
       if (cleaned) {
         inlineParts.push(cleaned);
       }
-      currentInline = '';
+      currentInline.length = 0;
     };
 
     for (const child of liNode.childNodes || []) {
@@ -224,20 +219,7 @@ export function extractPageContent(
           continue;
         }
       }
-      let part = serializeNode(child, baseUrl, ctx);
-      if (!part) {
-        continue;
-      }
-      if (child.nodeType === 3) {
-        if (!currentInline || currentInline.endsWith('\n')) {
-          part = part.replace(/^[ \t]+/, '');
-        } else if (currentInline.endsWith(' ') && part.startsWith(' ')) {
-          part = part.replace(/^ +/, '');
-        }
-      } else if (currentInline.endsWith(' ') && part.startsWith(' ')) {
-        part = part.replace(/^ +/, '');
-      }
-      currentInline += part;
+      appendChildText(currentInline, child, baseUrl, ctx);
     }
     flushInline();
 
@@ -307,31 +289,7 @@ export function extractPageContent(
     return trNodes;
   }
 
-  function serializeTableAsBlocks(tableNode, baseUrl, ctx) {
-    const blocks = [];
-    for (const row of collectTableRows(tableNode)) {
-      for (const cell of row.childNodes || []) {
-        if (cell.nodeType !== 1 || isSkippedElement(cell)) {
-          continue;
-        }
-        const tag = cell.tagName.toUpperCase();
-        if (tag !== 'TD' && tag !== 'TH') {
-          continue;
-        }
-        const content = cleanupMarkdown(serializeChildren(cell, baseUrl, ctx));
-        if (content) {
-          blocks.push(content);
-        }
-      }
-    }
-    return blocks.length > 0 ? `\n\n${blocks.join('\n\n')}\n\n` : '';
-  }
-
   function serializeTable(tableNode, baseUrl, ctx) {
-    if (tableNode.querySelector?.('table')) {
-      return serializeTableAsBlocks(tableNode, baseUrl, ctx);
-    }
-
     const trNodes = collectTableRows(tableNode);
     const rows = [];
     let hasTh = false;
@@ -349,11 +307,7 @@ export function extractPageContent(
         if (tag === 'TH') {
           hasTh = true;
         }
-        const text = cleanupMarkdown(serializeChildren(cell, baseUrl, ctx))
-          .replace(/\s*\n+\s*/g, ' ')
-          .replace(/\|/g, '\\|')
-          .trim();
-        cells.push(text);
+        cells.push(cleanupMarkdown(serializeChildren(cell, baseUrl, ctx)));
       }
       if (cells.length > 0) {
         rows.push(cells);
@@ -365,39 +319,32 @@ export function extractPageContent(
     }
 
     const colCount = Math.max(...rows.map((row) => row.length));
-    for (const row of rows) {
-      while (row.length < colCount) {
-        row.push('');
-      }
-    }
-
-    let emptyCells = 0;
-    const totalCells = rows.length * colCount;
-    for (const row of rows) {
-      for (const cell of row) {
-        if (!cell) {
-          emptyCells += 1;
-        }
-      }
-    }
-    if (emptyCells === totalCells) {
+    const filled = rows.flat().filter(Boolean);
+    if (!filled.length) {
       return '';
     }
-
-    const headerAllEmpty = rows[0].every((cell) => !cell);
-    const anyRowAllEmpty = rows.some((row) => row.every((cell) => !cell));
-    const isLayout =
-      headerAllEmpty ||
-      anyRowAllEmpty ||
-      (!hasTh && (colCount < 2 || rows.length < 2 || emptyCells * 2 >= totalCells));
-
-    if (isLayout) {
-      return serializeTableAsBlocks(tableNode, baseUrl, ctx);
+    if (
+      tableNode.querySelector?.('table') ||
+      rows.some((row) => !row.some(Boolean)) ||
+      (!hasTh && (colCount < 2 || rows.length < 2 || filled.length * 2 <= rows.length * colCount))
+    ) {
+      return `\n\n${filled.join('\n\n')}\n\n`;
     }
 
-    const formatRow = (cells) => `| ${cells.join(' | ')} |`;
+    const formatRow = (cells) => {
+      const values = cells.map((cell) =>
+        cell
+          .replace(/\s*\n+\s*/g, ' ')
+          .replace(/\|/g, '\\|')
+          .trim()
+      );
+      while (values.length < colCount) {
+        values.push('');
+      }
+      return `| ${values.join(' | ')} |`;
+    };
     const header = formatRow(rows[0]);
-    const separator = `| ${rows[0].map(() => '---').join(' | ')} |`;
+    const separator = `| ${Array(colCount).fill('---').join(' | ')} |`;
     const body = rows.slice(1).map(formatRow);
     return `\n\n${[header, separator, ...body].join('\n')}\n\n`;
   }
@@ -442,7 +389,7 @@ export function extractPageContent(
     }
 
     if (tag === 'CODE') {
-      const code = (node.textContent || '').replace(/\r?\n/g, ' ');
+      const code = extractPreText(node).replace(/\r?\n/g, ' ');
       if (!code) {
         return '';
       }
@@ -537,9 +484,10 @@ export function extractPageContent(
     }
   }
 
+  const safeUrl = absoluteHttpUrl(pageUrl);
   const response = {
-    url: pageUrl,
-    title: rootDocument.title || pageUrl,
+    url: safeUrl,
+    title: rootDocument.title?.trim() || safeUrl,
     content: '',
     links: [],
   };
@@ -548,31 +496,31 @@ export function extractPageContent(
     const Reader = typeof window === 'undefined' ? undefined : window.Readability;
     if (Reader) {
       const docClone = rootDocument.cloneNode(true);
-      if (baseUrl && typeof docClone.createElement === 'function') {
-        const existingBase = docClone.querySelector?.('base[href]');
-        if (existingBase) {
-          existingBase.setAttribute('href', baseUrl);
-        } else {
-          const baseEl = docClone.createElement('base');
-          baseEl.setAttribute('href', baseUrl);
-          const target = docClone.head || docClone.documentElement;
-          if (target) {
-            target.insertBefore(baseEl, target.firstChild);
+      for (const hidden of docClone.querySelectorAll('[hidden], [aria-hidden]')) {
+        if (isSkippedElement(hidden)) {
+          hidden.remove();
+        }
+      }
+      // Offscreen CSP blocks <base>. Give Readability the correct URLs before it rewrites them.
+      if (docClone.baseURI !== baseUrl) {
+        for (const anchor of docClone.querySelectorAll('a[href]')) {
+          const resolved = absoluteHttpUrl(anchor.getAttribute('href'), baseUrl);
+          if (resolved) {
+            anchor.setAttribute('href', resolved);
           }
         }
       }
-      const parsed = new Reader(docClone).parse();
-      if (parsed) {
-        let markdown = '';
-        if (parsed.content) {
+      const parsed = new Reader(docClone, { serializer: (el) => el }).parse();
+      if (parsed?.content) {
+        let node = parsed.content;
+        if (typeof node === 'string') {
           const template = rootDocument.createElement('template');
-          template.innerHTML = parsed.content;
-          markdown = serializeRoot(template.content, baseUrl);
+          template.innerHTML = node;
+          node = template.content;
         }
-        const extracted = markdown || parsed.textContent?.trim() || '';
-        if (extracted) {
-          response.content = extracted;
-          response.title = parsed.title || response.title;
+        response.content = serializeRoot(node, baseUrl);
+        if (response.content && parsed.title) {
+          response.title = parsed.title;
         }
       }
     }
@@ -587,8 +535,14 @@ export function extractPageContent(
       if (!element) {
         continue;
       }
-      const serialized = serializeRoot(element, baseUrl);
-      const text = serialized || element.innerText?.trim() || element.textContent?.trim() || '';
+      let ancestor = element.parentElement;
+      while (ancestor && !isSkippedElement(ancestor)) {
+        ancestor = ancestor.parentElement;
+      }
+      if (ancestor) {
+        continue;
+      }
+      const text = serializeRoot(element, baseUrl);
       if (text.length > 200) {
         response.content = text;
         break;
@@ -597,17 +551,17 @@ export function extractPageContent(
   }
 
   if (!response.content && rootDocument.body) {
-    const serialized = serializeRoot(rootDocument.body, baseUrl);
-    response.content =
-      serialized ||
-      rootDocument.body.innerText?.trim() ||
-      rootDocument.body.textContent?.trim() ||
-      '';
+    response.content = serializeRoot(rootDocument.body, baseUrl);
   }
 
-  response.links = Array.from(rootDocument.querySelectorAll('a[href]'))
-    .map((anchor) => absoluteHttpUrl(anchor.getAttribute('href'), baseUrl))
-    .filter(Boolean);
+  if (collectLinks) {
+    for (const anchor of rootDocument.querySelectorAll('a[href]')) {
+      const link = absoluteHttpUrl(anchor.getAttribute('href'), baseUrl);
+      if (link) {
+        response.links.push(link);
+      }
+    }
+  }
 
   return response;
 }

@@ -43,7 +43,7 @@ export function handleOffscreenMessage(message, sender, runtimeId, urlApi = URL)
     try {
       const doc = new DOMParser().parseFromString(message.html, 'text/html');
       const pageUrl = typeof message.url === 'string' ? message.url : '';
-      const parsed = extractPageContent(doc, pageUrl);
+      const parsed = extractPageContent(doc, pageUrl, message.collectLinks);
       return {
         title: parsed.title,
         content: parsed.content,

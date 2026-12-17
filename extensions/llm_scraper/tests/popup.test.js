@@ -1,32 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { describe, test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { initPopup } from '../src/popup/popup.js';
 import { createChromeMock } from './chrome-mock.js';
 
-const POPUP_HTML = `
-  <label><input type="checkbox" id="crawlMode"> Crawl sub-pages</label>
-  <p id="crawlWarning" hidden>Crawl opens each link on this site. A link can change your account or log you out.</p>
-  <div id="crawlSettings" class="inactive" data-active="false">
-    <p class="crawl-settings-label">Crawl options (active when Crawl sub-pages is checked)</p>
-    <input type="number" id="maxPages" value="50">
-    <input type="number" id="maxDepth" value="0" min="0" max="20">
-    <input type="number" id="concurrency" value="3">
-    <input type="number" id="delay" value="0">
-  </div>
-  <button id="startButton">Start</button>
-  <button id="stopButton" disabled>Stop</button>
-  <button id="copyButton" disabled>Copy Markdown</button>
-  <button id="clearLogButton">Clear Log</button>
-  <div id="status" aria-live="polite">Ready</div>
-  <div id="progress">
-    <span id="processed">0</span>
-    <span id="total">0</span>
-    <span id="failed">0</span>
-    <progress id="progressBar" value="0" max="1"></progress>
-  </div>
-  <div id="debugLog"></div>
-`;
+const POPUP_HTML = readFileSync(new URL('../src/popup/popup.html', import.meta.url), 'utf8');
 
 const MINIMAL_POPUP_HTML = `
   <input type="checkbox" id="crawlMode">
@@ -74,6 +53,31 @@ describe('popup controls', () => {
 
   beforeEach(() => {
     chromeApi = createChromeMock();
+  });
+
+  test('single-page Start skips permissions and preserves a completion before the reply', async () => {
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    const port = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    const notify = port.onMessage.addListener.mock.calls[0].arguments[0];
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      assert.equal(message.action, 'start');
+      notify({
+        status: 'Saved errors.example.md',
+        tone: 'success',
+        processed: 1,
+        total: 1,
+        done: true,
+        hasMarkdown: true,
+      });
+      callback({ success: true });
+    });
+    document.getElementById('startButton').click();
+    assert.equal(chromeApi.permissions.request.mock.callCount(), 0);
+    assert.equal(document.getElementById('startButton').disabled, false);
+    assert.equal(document.getElementById('copyButton').disabled, false);
+    assert.equal(document.getElementById('processed').textContent, '1');
+    assert.ok(document.getElementById('status').classList.contains('status-success'));
   });
 
   test('does not switch to running state when start fails', async () => {
@@ -150,6 +154,7 @@ describe('popup controls', () => {
 
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
+    document.getElementById('crawlMode').checked = true;
     const startButton = document.getElementById('startButton');
 
     startButton.click();
@@ -176,6 +181,7 @@ describe('popup controls', () => {
     });
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
+    document.getElementById('crawlMode').checked = true;
 
     document.getElementById('startButton').click();
     await flushPopupClick();
@@ -196,6 +202,7 @@ describe('popup controls', () => {
     );
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
+    document.getElementById('crawlMode').checked = true;
 
     document.getElementById('startButton').click();
     await flushPopupClick();
@@ -223,6 +230,7 @@ describe('popup controls', () => {
         Promise.resolve([{ id: 5, active: true, url }])
       );
       const dom = await loadPopup(chromeApi);
+      dom.window.document.getElementById('crawlMode').checked = true;
       dom.window.document.getElementById('startButton').click();
       await flushPopupClick();
 
@@ -249,6 +257,7 @@ describe('popup controls', () => {
           ? {
               success: true,
               running: true,
+              tone: 'info',
               status: 'Scraping',
               processed: 2,
               total: 50,
@@ -268,7 +277,7 @@ describe('popup controls', () => {
     assert.equal(document.getElementById('startButton').disabled, true);
     assert.equal(document.getElementById('stopButton').disabled, false);
     assert.equal(document.getElementById('status').textContent, 'Scraping');
-    assert.ok(document.getElementById('status').classList.contains('status-running'));
+    assert.ok(document.getElementById('status').classList.contains('status-info'));
     assert.equal(document.getElementById('processed').textContent, '2');
     assert.equal(document.getElementById('total').textContent, '50');
     assert.equal(document.getElementById('failed').textContent, '1');
@@ -287,6 +296,7 @@ describe('popup controls', () => {
           ? {
               success: true,
               running: false,
+              tone: 'success',
               status: 'Scraping complete example.md',
               processed: 3,
               total: 3,
@@ -324,6 +334,7 @@ describe('popup controls', () => {
           ? {
               success: true,
               running: false,
+              tone: 'success',
               status: 'Scraping complete huge.md',
               processed: 20,
               total: 20,
@@ -352,13 +363,15 @@ describe('popup controls', () => {
     const crawlSettings = document.getElementById('crawlSettings');
     assert.equal(document.getElementById('crawlMode').checked, false);
     assert.equal(warning.hidden, true);
-    assert.ok(crawlSettings.classList.contains('inactive'));
+    assert.ok(crawlSettings.disabled);
 
     document.getElementById('crawlMode').checked = true;
     document.getElementById('crawlMode').dispatchEvent(new dom.window.Event('change'));
     assert.equal(warning.hidden, false);
-    assert.equal(crawlSettings.classList.contains('inactive'), false);
-    assert.equal(crawlSettings.dataset.active, 'true');
+    assert.equal(crawlSettings.disabled, false);
+    document.getElementById('startButton').click();
+    assert.ok(crawlSettings.disabled);
+    assert.ok(document.getElementById('maxDepth').matches(':disabled'));
     assert.ok(warning.textContent.includes('A link can change your account or log you out.'));
   });
 
@@ -380,6 +393,7 @@ describe('popup controls', () => {
     const listener = port.onMessage.addListener.mock.calls[0].arguments[0];
     listener({
       done: true,
+      tone: 'info',
       status: 'Stopped. Saved 1 page(s).',
       processed: 1,
       total: 1,
@@ -388,7 +402,7 @@ describe('popup controls', () => {
     });
 
     assert.equal(document.getElementById('status').textContent, 'Stopped. Saved 1 page(s).');
-    assert.ok(document.getElementById('status').classList.contains('status-warning'));
+    assert.ok(document.getElementById('status').classList.contains('status-info'));
     assert.equal(document.getElementById('startButton').disabled, false);
     assert.equal(document.getElementById('stopButton').disabled, true);
     assert.equal(document.getElementById('failed').textContent, '2');
@@ -492,7 +506,14 @@ describe('popup controls', () => {
         statusCalls += 1;
         callback(
           statusCalls === 1
-            ? { success: true, running: true, status: 'Scraping', processed: 1, total: 5 }
+            ? {
+                success: true,
+                running: true,
+                tone: 'info',
+                status: 'Scraping',
+                processed: 1,
+                total: 5,
+              }
             : { success: true, running: false, status: 'Ready', processed: 0, total: 0 }
         );
         return undefined;
@@ -523,6 +544,7 @@ describe('popup controls', () => {
         callback({
           success: true,
           running: false,
+          tone: 'success',
           status: 'Scraping complete page.md',
           processed: 1,
           total: 1,
@@ -572,6 +594,7 @@ describe('popup controls', () => {
         callback({
           success: true,
           running: false,
+          tone: 'success',
           status: 'Scraping complete page.md',
           processed: 1,
           total: 1,
@@ -633,6 +656,7 @@ describe('popup controls', () => {
     const onMessage = port.onMessage.addListener.mock.calls[0].arguments[0];
     onMessage({
       done: true,
+      tone: 'success',
       status: 'Scraping complete test.md',
       processed: 1,
       total: 1,
@@ -709,6 +733,7 @@ describe('popup controls', () => {
         callback({
           success: true,
           running: false,
+          tone: 'success',
           status: 'Scraping complete page.md',
           processed: 1,
           total: 1,
@@ -757,6 +782,7 @@ describe('popup controls', () => {
         callback({
           success: true,
           running: true,
+          tone: 'info',
           status: 'Scraping',
           processed: 2,
           total: 5,
@@ -775,6 +801,7 @@ describe('popup controls', () => {
 
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
+    document.getElementById('crawlMode').checked = true;
     const startButton = document.getElementById('startButton');
     const stopButton = document.getElementById('stopButton');
 
@@ -829,6 +856,7 @@ describe('popup controls', () => {
 
     onMessage({
       done: true,
+      tone: 'success',
       status: 'Scraping complete reconnected.md',
       processed: 2,
       total: 2,
@@ -846,6 +874,7 @@ describe('popup controls', () => {
         callback({
           success: true,
           running: false,
+          tone: 'success',
           status: 'Scraping complete errors.example.com_2026.md',
           processed: 1,
           total: 1,
@@ -872,6 +901,7 @@ describe('popup controls', () => {
         callback({
           success: true,
           running: false,
+          tone: 'success',
           status: 'Scraping complete page.md',
           processed: 1,
           total: 1,

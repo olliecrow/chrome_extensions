@@ -291,7 +291,7 @@ export function generateFilename(domain) {
     .replace(/\.{2,}/g, '.')
     .replace(/^[.-]+|[.-]+$/g, '')
     .replace(/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?=\.|$)/i, '_$&')
-    .slice(0, 180)
+    .slice(0, 100)
     .replace(/[.-]+$/g, '');
   return `${safeDomain || 'scraped-pages'}_${timestamp}.md`;
 }

@@ -1,3 +1,4 @@
+import { normalizeUrl } from '../shared/utils.js';
 import { TaskState } from './taskState.js';
 import { CONFIG } from '../shared/config.js';
 
@@ -30,9 +31,11 @@ export class TaskManager {
     this.tasks.delete(taskId);
   }
 
-  recordSummary(tabId, summary, markdown = null) {
-    if (typeof tabId !== 'number') {
-      return;
+  async recordSummary(task, summary, markdown, tabs) {
+    const { taskId: tabId, startingUrl } = task;
+    const tab = await tabs.get(tabId).catch(() => null);
+    if (!tab || task.historyInvalid || normalizeUrl(tab.url) !== startingUrl) {
+      return false;
     }
 
     this.lastSummaries.delete(tabId);
@@ -48,6 +51,8 @@ export class TaskManager {
     }
 
     this.lastSummaries.set(tabId, {
+      url: startingUrl,
+      tone: summary.tone ?? 'info',
       status: summary?.status ?? 'Ready',
       processed: summary?.processed ?? 0,
       total: summary?.total ?? 0,
@@ -62,17 +67,28 @@ export class TaskManager {
       this.lastSummaries.delete(oldestKey);
       this.lastMarkdown.delete(oldestKey);
     }
+    return canCopy;
   }
 
-  getSummary(tabId) {
-    return this.lastSummaries.get(tabId) ?? null;
+  getSummary(tabId, url) {
+    const summary = this.lastSummaries.get(tabId);
+    // Chrome can omit the URL change when access to the previous origin expires.
+    if (summary && url !== undefined && normalizeUrl(url) !== summary.url) {
+      this.clearTabHistory(tabId);
+      return null;
+    }
+    return summary ?? null;
   }
 
-  getLastMarkdown(tabId) {
-    return this.lastMarkdown.get(tabId) ?? null;
+  getLastMarkdown(tabId, url) {
+    return this.getSummary(tabId, url)?.hasMarkdown ? this.lastMarkdown.get(tabId) : null;
   }
 
   clearTabHistory(tabId) {
+    const task = this.tasks.get(tabId);
+    if (task) {
+      task.historyInvalid = true;
+    }
     this.lastSummaries.delete(tabId);
     this.lastMarkdown.delete(tabId);
   }
@@ -98,6 +114,7 @@ export class TaskManager {
     if (task && data && typeof data === 'object') {
       if (typeof data.status === 'string' && data.status) {
         task.lastStatus = data.status;
+        task.lastTone = data.tone ?? 'info';
       }
       if (typeof data.debug === 'string' && data.debug) {
         task.addLog(data.debug);
@@ -113,7 +130,7 @@ export class TaskManager {
 
     for (const port of ports) {
       try {
-        port.postMessage(data);
+        port.postMessage({ tone: 'info', ...data });
       } catch {
         inactive.push(port);
       }

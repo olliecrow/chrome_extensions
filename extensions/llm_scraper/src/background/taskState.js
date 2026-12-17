@@ -57,6 +57,7 @@ export class TaskState {
     this.lastStatus = 'Starting scraping task...';
     this.attempts = 0;
     this.inProgress = 0;
+    this.offscreenReady = null;
     this.nextStart = 0;
     this.abort = false;
     this.abortController = new AbortController();
@@ -92,7 +93,15 @@ export class TaskState {
     this.abortController.abort();
   }
 
-  getNextUrl() {
+  getNextUrl(activeDepth) {
+    // A slower sibling can still discover a shorter route to the next page.
+    if (
+      this.settings.maxDepth &&
+      activeDepth !== undefined &&
+      this.depths.get(this.queue[0] ?? this.overflow[0]) !== activeDepth
+    ) {
+      return null;
+    }
     const next = this.queue.shift() ?? this.overflow.shift() ?? null;
     const backlogCap = Math.min(CONFIG.LIMITS.MAX_PAGES, this.settings.maxPages * 4);
     while (this.queue.length < backlogCap && this.overflow.length > 0) {
@@ -186,7 +195,7 @@ export class TaskState {
 
     this.visited.add(normalized);
     this.contentMap.set(normalized, {
-      title: content?.title ?? url,
+      title: content?.title || normalized,
       textContent: content?.textContent ?? '',
     });
 

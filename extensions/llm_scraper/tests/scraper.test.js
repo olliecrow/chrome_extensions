@@ -61,6 +61,77 @@ describe('PageScraper', () => {
     task = createTask();
   });
 
+  test('reserves 15 simultaneous starts when the delay is zero', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+    assert.deepEqual(
+      Array.from({ length: 15 }, () => scraper.reserveStart(task)),
+      Array(15).fill(1000)
+    );
+  });
+
+  test('uses the complete starting tab without fetching, collecting links, or closing it', async () => {
+    const single = new TaskState(17, 'https://example.com/');
+    assert.equal(await scraper.scrape(single, single.startingUrl), true);
+    const { target, args } = chrome.scripting.executeScript.mock.calls.at(-1).arguments[0];
+    assert.equal(target.tabId, 17);
+    assert.deepEqual(args, [null, null, false]);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(chrome.tabs.create.mock.callCount(), 0);
+    assert.equal(chrome.tabs.remove.mock.callCount(), 0);
+  });
+
+  test('uses cache defaults and shares offscreen setup across concurrent pages at max depth', async () => {
+    task.settings.maxDepth = 1;
+    const pages = ['https://example.com/a', 'https://example.com/b'];
+    globalThis.fetch = mock.fn(async (url) => ({
+      url,
+      headers: { get: () => 'text/html' },
+      text: async () => '<p>Body</p>',
+    }));
+    chrome.runtime.sendMessage.mock.mockImplementation(async () => ({
+      content: 'Body '.repeat(50),
+    }));
+    await Promise.all(
+      pages.map((url) => {
+        task.addToQueue(url, 1);
+        return scraper.scrape(task, url);
+      })
+    );
+    assert.equal(task.contentMap.size, 2);
+    assert.equal(chrome.runtime.getContexts.mock.callCount(), 1);
+    assert.ok(fetch.mock.calls.every((call) => call.arguments[1].cache === 'default'));
+    assert.ok(
+      chrome.runtime.sendMessage.mock.calls.every(
+        (call) => call.arguments[0].collectLinks === false
+      )
+    );
+  });
+
+  test('does not retry a rejected cross-origin fetch as a navigation', async () => {
+    globalThis.fetch = mock.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    assert.equal(await scraper.scrape(task, 'https://example.com/out'), false);
+    assert.equal(chrome.tabs.create.mock.callCount(), 0);
+    assert.equal(task.failures.size, 1);
+  });
+
+  test('strips credentials from redirects and plain text titles, and normalizes newlines', async () => {
+    const url = 'https://example.com/notes';
+    globalThis.fetch = mock.fn(async () => ({
+      url: 'https://reader:pass@example.com/notes',
+      headers: { get: () => 'text/plain' },
+      text: async () => 'Line one\r\nLine two',
+    }));
+    await scraper.scrape(task, url);
+    assert.deepEqual(task.contentMap.get(url), { title: url, textContent: 'Line one\nLine two' });
+    taskManager.sendStatus = mock.fn();
+    scraper.leftSite(task, url, 'https://reader:pass@example.org/');
+    const debug = taskManager.sendStatus.mock.calls[0].arguments[1].debug;
+    assert.ok(debug.includes('https://example.org/'));
+    assert.doesNotMatch(debug, /reader|pass/);
+  });
+
   test('reserves start offsets before any timer fires', () => {
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
     try {
@@ -284,11 +355,11 @@ describe('PageScraper', () => {
     }));
     chrome.runtime.sendMessage.mock.mockImplementation(async ({ html }) => {
       assert.ok(html.includes(text));
-      return { url: 'https://example.com/', title: 'Latin', content: text, links: [] };
+      return { url: 'https://example.com/latin', title: 'Latin', content: text, links: [] };
     });
-    assert.equal(await scraper.scrape(task, 'https://example.com/'), true);
+    assert.equal(await scraper.scrape(task, 'https://example.com/latin'), true);
     assert.equal(chrome.tabs.create.mock.callCount(), 0);
-    assert.equal(task.contentMap.get('https://example.com/').textContent, text);
+    assert.equal(task.contentMap.get('https://example.com/latin').textContent, text);
   });
 
   for (const type of ['', 'text/html']) {
@@ -304,7 +375,7 @@ describe('PageScraper', () => {
         ).body,
       }));
       chrome.runtime.sendMessage.mock.mockImplementation(async ({ html }) => ({
-        url: 'https://example.com/',
+        url: 'https://example.com/latin',
         title: 'Static',
         content: html,
         links: [],
@@ -315,7 +386,7 @@ describe('PageScraper', () => {
         [
           {
             result: {
-              url: 'https://example.com/',
+              url: 'https://example.com/latin',
               title: 'Latin meta',
               content: text,
               links: [],
@@ -323,9 +394,9 @@ describe('PageScraper', () => {
           },
         ],
       ]);
-      assert.equal(await scraper.scrape(task, 'https://example.com/'), true);
+      assert.equal(await scraper.scrape(task, 'https://example.com/latin'), true);
       assert.equal(chrome.tabs.create.mock.callCount(), 1);
-      assert.equal(task.contentMap.get('https://example.com/').textContent, text);
+      assert.equal(task.contentMap.get('https://example.com/latin').textContent, text);
     });
   }
 
@@ -1458,7 +1529,7 @@ describe('extractPageContent', () => {
           parse() {
             return {
               title: 'Readable title',
-              textContent: 'Readable content with enough text to use. '.repeat(5),
+              content: 'Readable content with enough text to use. '.repeat(5),
             };
           }
         };
@@ -1474,7 +1545,7 @@ describe('extractPageContent', () => {
 
   test('falls back to main page text when Readability is missing', () => {
     withDom('<main></main>', () => {
-      document.querySelector('main').innerText = 'Main content '.repeat(30);
+      document.querySelector('main').textContent = 'Main content '.repeat(30);
 
       const result = extractPageContent();
 
@@ -1530,7 +1601,7 @@ describe('extractPageContent', () => {
 
   test('uses body text as the last content fallback', () => {
     withDom('<section></section>', () => {
-      document.body.innerText = 'Body text fallback';
+      document.body.textContent = 'Body text fallback';
 
       const result = extractPageContent();
 

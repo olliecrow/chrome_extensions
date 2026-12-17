@@ -56,7 +56,12 @@ describe('background controller', () => {
     },
     revokeObjectURL: () => undefined,
   };
-  const downloadedText = (index = 0) => blobs.get(downloads[index].url).text();
+  const downloadedText = (index = 0) => {
+    const { url } = downloads[index];
+    return url.startsWith('blob:')
+      ? blobs.get(url).text()
+      : Buffer.from(url.split(',')[1], 'base64').toString();
+  };
 
   beforeEach(() => {
     downloads = [];
@@ -71,6 +76,93 @@ describe('background controller', () => {
       downloads.push(options);
       return Promise.resolve(1);
     });
+  });
+
+  test('finishes each bounded depth before following longer routes to shared pages', async () => {
+    const routes = {
+      '/': ['/fast', '/slow'],
+      '/fast': ['/detour'],
+      '/slow': ['/shared'],
+      '/detour': ['/shared'],
+      '/shared': ['/leaf'],
+    };
+    const { taskManager, processTask } = installBackground(chrome, {
+      scraper: {
+        async scrape(task, url) {
+          const path = new URL(url).pathname;
+          if (path === '/slow') {
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+          task.addContent(url, { title: path, textContent: path });
+          for (const link of routes[path] ?? []) {
+            task.addToQueue(new URL(link, url).href, task.getDepth(url) + 1);
+          }
+        },
+      },
+    });
+    const task = taskManager.createTask(3, 'https://example.com/', {
+      maxDepth: 3,
+      concurrency: 3,
+      crawlMode: true,
+    });
+    await processTask(task);
+    assert.equal(task.getDepth('https://example.com/shared'), 2);
+    assert.ok(task.contentMap.has('https://example.com/leaf'));
+  });
+
+  for (const state of ['complete', 'interrupted', 'timeout']) {
+    test(`holds the large download URL until ${state}`, async (t) => {
+      chrome.downloads.search.mock.mockImplementation(async () => [{ state: 'in_progress' }]);
+      const { taskManager, processTask } = installBackground(chrome, {
+        scraper: {
+          async scrape(task, url) {
+            task.addContent(url, { title: 'Wide', textContent: '😀'.repeat(530_000) });
+          },
+        },
+      });
+      const task = taskManager.createTask(6, 'https://example.com/', {});
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const run = processTask(task);
+      await new Promise((resolve) => setImmediate(resolve));
+      const change = lastCallArg(chrome.downloads.onChanged.addListener);
+      change({ id: 2, state: { current: 'complete' } });
+      change({ id: 1, state: { current: 'in_progress' } });
+      t.mock.timers.tick(24_999);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(chrome.offscreen.isOpen(), true);
+      assert.ok(!messages.some(({ action }) => action === 'revoke-download-url'));
+      if (state === 'timeout') {
+        t.mock.timers.tick(1);
+      } else {
+        change({ id: 1, state: { current: state } });
+      }
+      await run;
+      assert.equal(lastCallArg(chrome.downloads.onChanged.removeListener), change);
+      assert.equal(messages.at(-1).action, 'revoke-download-url');
+      assert.equal(chrome.offscreen.isOpen(), false);
+      assert.equal(taskManager.getSummary(6).tone, state === 'interrupted' ? 'error' : 'success');
+    });
+  }
+
+  test('clears tab history on navigation and never restores it after closing mid-run', async () => {
+    const { taskManager, processTask } = installBackground(chrome);
+    const start = () => processTask(taskManager.createTask(4, 'https://example.com/', {}));
+    const update = lastCallArg(chrome.tabs.onUpdated.addListener);
+    await start();
+    update(4, { status: 'complete' });
+    assert.equal(taskManager.getSummary(4).url, 'https://example.com/');
+    assert.ok(taskManager.getLastMarkdown(4));
+    update(4, { url: 'https://example.com/next' });
+    assert.equal(taskManager.getSummary(4), null);
+    assert.equal(taskManager.getLastMarkdown(4), null);
+    await start();
+    assert.equal(taskManager.getLastMarkdown(4, 'https://another.example/'), null);
+    assert.equal(taskManager.getSummary(4), null);
+    const pending = start();
+    lastCallArg(chrome.tabs.onRemoved.addListener)(4);
+    await pending;
+    assert.equal(taskManager.getSummary(4), null);
+    assert.equal(taskManager.getLastMarkdown(4), null);
   });
 
   test('saves a partial file after in-flight work finishes', async () => {
@@ -125,11 +217,11 @@ describe('background controller', () => {
     await waitFor(() => taskManager.getTask(7) === null);
 
     assert.equal(downloads.length, 1);
-    assert.equal(downloads[0].url.startsWith('blob:'), true);
+    assert.ok(downloads[0].url.startsWith('data:text/markdown;charset=utf-8;base64,'));
     const text = await downloadedText();
     assert.ok(text.includes('first body'));
     assert.equal(text.includes('second body'), false);
-    assert.ok(chrome.offscreen.closeDocument.mock.callCount() >= 1);
+    assert.equal(chrome.offscreen.createDocument.mock.callCount(), 0);
   });
 
   test('reports scraping complete after the last page', async () => {
@@ -159,14 +251,15 @@ describe('background controller', () => {
     await waitFor(() => taskManager.getTask(3) === null);
     const done = statuses.find((data) => data.done);
     assert.equal(done.processed, 1);
+    assert.equal(done.tone, 'success');
     assert.equal(done.total, 1);
     assert.equal(done.status.startsWith('Scraping complete'), true);
     assert.ok(done.status.includes('.md'));
     assert.equal(downloads.length, 1);
-    assert.equal(downloads[0].url.startsWith('blob:'), true);
+    assert.ok(downloads[0].url.startsWith('data:text/markdown;charset=utf-8;base64,'));
   });
 
-  test('retries a rejected filename with the same captured blob', async () => {
+  test('retries a rejected filename with the same captured data URL', async () => {
     chrome.downloads.download.mock.mockImplementationOnce(
       () => Promise.reject(new Error('Invalid filename')),
       0
@@ -190,7 +283,7 @@ describe('background controller', () => {
     assert.ok((await downloadedText()).includes('Captured text survives'));
     assert.equal(
       messages.filter((message) => message.action === 'append-download-chunk').length,
-      1
+      0
     );
   });
 
@@ -250,6 +343,7 @@ describe('background controller', () => {
   });
 
   test('reports running, stopping, and post-completion status for the current tab', async () => {
+    chrome.tabs.get.mock.mockImplementation(async () => ({ url: 'https://example.com/live' }));
     let releaseTask;
     const taskManager = new TaskManager();
     installBackground(chrome, {
@@ -273,6 +367,7 @@ describe('background controller', () => {
       running: false,
       stopping: false,
       status: 'Ready',
+      tone: 'info',
       processed: 0,
       total: 0,
       failed: 0,
@@ -438,7 +533,10 @@ describe('background controller', () => {
       taskManager,
       scraper: {
         async scrape(task) {
-          task.addContent('https://example.com/fail', { title: 'T', textContent: 'body' });
+          task.addContent('https://example.com/fail', {
+            title: 'T',
+            textContent: '😀'.repeat(530_000),
+          });
           return true;
         },
       },
@@ -532,7 +630,7 @@ describe('background controller', () => {
       taskManager,
       scraper: {
         async scrape(task, url) {
-          task.addContent(url, { title: 'T', textContent: 'body' });
+          task.addContent(url, { title: 'T', textContent: '😀'.repeat(530_000) });
           return true;
         },
       },
@@ -611,7 +709,7 @@ describe('background controller', () => {
       taskManager,
       scraper: {
         async scrape(task, url) {
-          task.addContent(url, { title: 'T', textContent: 'body' });
+          task.addContent(url, { title: 'T', textContent: '😀'.repeat(530_000) });
           return true;
         },
       },
@@ -728,7 +826,7 @@ describe('background controller', () => {
       taskManager,
       scraper: {
         async scrape(task, url) {
-          task.addContent(url, { title: 'NonBlob', textContent: 'content' });
+          task.addContent(url, { title: 'NonBlob', textContent: '😀'.repeat(530_000) });
           return true;
         },
       },
@@ -758,6 +856,7 @@ describe('background controller', () => {
   });
 
   test('reports Task failed with done: true and failure summary if processTask rejects unexpectedly', async () => {
+    chrome.tabs.get.mock.mockImplementation(async () => ({ url: 'https://example.com/fatal' }));
     const taskManager = new TaskManager();
     const statuses = [];
     const originalSend = taskManager.sendStatus.bind(taskManager);

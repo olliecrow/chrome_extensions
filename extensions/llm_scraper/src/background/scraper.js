@@ -1,5 +1,11 @@
 import { CONFIG } from '../shared/config.js';
-import { delay, isValidUrl, hasExcludedExtension, isSameSite } from '../shared/utils.js';
+import {
+  delay,
+  isValidUrl,
+  hasExcludedExtension,
+  isSameSite,
+  normalizeUrl,
+} from '../shared/utils.js';
 import { extractPageContent } from '../shared/extractor.js';
 import { ensureOffscreenDocument } from './offscreenDoc.js';
 
@@ -24,10 +30,9 @@ export class PageScraper {
   }
 
   reserveStart(task) {
-    const gap = task.settings.delay > 0 ? task.settings.delay : CONFIG.TIMEOUTS.BETWEEN_REQUESTS;
     const now = Date.now();
     const startAt = Math.max(now, task.nextStart ?? 0);
-    task.nextStart = startAt + gap;
+    task.nextStart = startAt + task.settings.delay;
     return startAt;
   }
 
@@ -71,9 +76,15 @@ export class PageScraper {
         return false;
       }
 
-      // A server never sees a hash route, so a fetch returns only the app
-      // shell. Normalized URLs keep a hash only for such routes.
-      const fetched = new URL(url).hash ? null : await this.fetchStaticPage(task, url);
+      const depth = task.getDepth(url);
+      const { crawlMode, maxDepth } = task.settings;
+      const collectLinks = crawlMode && (!maxDepth || depth < maxDepth);
+      let fetched =
+        url === task.startingUrl ? await this.readStartingTab(task, collectLinks) : null;
+      // A hash route needs a rendered tab. Fetch only returns the app shell.
+      if (fetched === null && !task.abort && !new URL(url).hash) {
+        fetched = await this.fetchStaticPage(task, url, collectLinks);
+      }
       if (fetched === false) {
         return false;
       }
@@ -113,7 +124,7 @@ export class PageScraper {
             }
           }
           await this.injectReadability(task, tab.id);
-          content = await this.extractContent(tab.id);
+          content = await this.extractContent(tab.id, collectLinks);
           if (content && this.leftSite(task, url, content.url)) {
             return false;
           }
@@ -149,7 +160,9 @@ export class PageScraper {
         textContent: content.content,
       });
 
-      this.enqueueDiscoveredLinks(task, content.links, task.getDepth(url) + 1);
+      if (collectLinks) {
+        this.enqueueDiscoveredLinks(task, content.links, depth + 1);
+      }
 
       const saved = task.contentMap.size;
       this.taskManager.sendStatus(task.taskId, {
@@ -168,6 +181,7 @@ export class PageScraper {
       }
       this.taskManager.sendStatus(task.taskId, {
         status: 'Page scraping failed',
+        tone: 'error',
         processed: task.contentMap.size,
         total: task.estimatedTotal(1),
         failed: task.failures.size,
@@ -185,6 +199,26 @@ export class PageScraper {
     }
   }
 
+  async readStartingTab(task, collectLinks) {
+    try {
+      const tab = await this.chrome.tabs.get(task.taskId);
+      if (task.abort || tab?.status !== 'complete' || normalizeUrl(tab.url) !== task.startingUrl) {
+        return null;
+      }
+      await this.injectReadability(task, task.taskId);
+      const result = await this.extractContent(task.taskId, collectLinks);
+      if (result && this.leftSite(task, task.startingUrl, result.url)) {
+        return false;
+      }
+      // Navigation can race injection. Never save another page as the starting page.
+      return normalizeUrl(result?.url) === task.startingUrl && result?.content?.trim()
+        ? result
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   leftSite(task, url, landedUrl) {
     if (isSameSite(task.startingUrl, landedUrl || '')) {
       return false;
@@ -194,7 +228,7 @@ export class PageScraper {
       status: 'Skipping redirect off this site',
       failed: task.failures.size,
       skipped: task.skippedCount,
-      debug: `Redirect left the site: ${url} -> ${landedUrl || 'a site without access'}`,
+      debug: `Redirect left the site: ${normalizeUrl(url)} -> ${normalizeUrl(landedUrl) || 'a site without access'}`,
     });
     return true;
   }
@@ -307,7 +341,7 @@ export class PageScraper {
   }
 
   // Returns parsed content, null to fall back to a tab, or false to skip the URL.
-  async fetchStaticPage(task, url) {
+  async fetchStaticPage(task, url, collectLinks) {
     // One signal covers the headers and the body. Stop or the deadline aborts both.
     const signal = AbortSignal.any([
       task.signal,
@@ -319,7 +353,7 @@ export class PageScraper {
       response = await fetch(url, {
         credentials: 'include',
         redirect: 'follow',
-        cache: 'no-store',
+        cache: 'default',
         headers: { Accept: STATIC_ACCEPT_HEADER },
         signal,
       });
@@ -369,12 +403,12 @@ export class PageScraper {
       const decoded = await readCappedText(response, STATIC_TEXT_LIMIT, charset);
       html = decoded.text;
       if (isPlainText) {
-        const trimmed = html.trim();
+        const trimmed = html.replace(/\r\n?/g, '\n').trim();
         if (!trimmed) {
           task.recordSkip();
           return false;
         }
-        const finalUrl = response.url || url;
+        const finalUrl = normalizeUrl(response.url || url);
         return { url: finalUrl, title: finalUrl, content: trimmed, links: [] };
       }
       // No transport charset: compare the meta label with the encoding that
@@ -388,6 +422,13 @@ export class PageScraper {
       if (task.abort) {
         return false;
       }
+      // Chrome also reports a blocked cross-origin redirect as a generic fetch TypeError.
+      // Without headers we cannot verify the destination. Never retry it as a navigation.
+      if (!response && (error instanceof TypeError || /redirect|cors/i.test(error.message))) {
+        throw new Error('Fetch rejected before the destination could be verified', {
+          cause: error,
+        });
+      }
       this.taskManager.sendStatus(task.taskId, {
         debug: `Static fetch failed, opening a tab: ${error.message}`,
       });
@@ -396,13 +437,16 @@ export class PageScraper {
 
     let parsed;
     try {
-      await ensureOffscreenDocument(this.chrome);
+      task.offscreenReady ??= ensureOffscreenDocument(this.chrome);
+      await task.offscreenReady;
       parsed = await this.chrome.runtime.sendMessage({
         action: 'parse-html',
+        collectLinks,
         html,
         url: response.url,
       });
     } catch (error) {
+      task.offscreenReady = null;
       this.taskManager.sendStatus(task.taskId, {
         debug: `Static parse failed, opening a tab: ${error.message}`,
       });
@@ -434,10 +478,11 @@ export class PageScraper {
     }
   }
 
-  async extractContent(tabId) {
+  async extractContent(tabId, collectLinks) {
     const [result] = await this.chrome.scripting.executeScript({
       target: { tabId },
       func: extractPageContent,
+      args: [null, null, collectLinks],
     });
 
     return result?.result ?? null;

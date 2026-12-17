@@ -11,7 +11,7 @@ const lifetimes = new WeakMap();
 function lifetimeFor(chromeApi) {
   let lifetime = lifetimes.get(chromeApi);
   if (!lifetime) {
-    lifetime = { holders: 0, queue: Promise.resolve() };
+    lifetime = { holders: 0, open: false, queue: Promise.resolve() };
     lifetimes.set(chromeApi, lifetime);
   }
   return lifetime;
@@ -32,10 +32,12 @@ async function documentExists(chromeApi) {
 }
 
 export function ensureOffscreenDocument(chromeApi) {
-  return runInOrder(lifetimeFor(chromeApi), async () => {
+  const lifetime = lifetimeFor(chromeApi);
+  return runInOrder(lifetime, async () => {
     if (!(await documentExists(chromeApi))) {
       await chromeApi.offscreen.createDocument(OFFSCREEN_OPTIONS);
     }
+    lifetime.open = true;
   });
 }
 
@@ -49,7 +51,8 @@ export async function holdOffscreenDocument(chromeApi, work) {
     lifetime.holders -= 1;
     if (lifetime.holders === 0) {
       await runInOrder(lifetime, async () => {
-        if (lifetime.holders === 0 && (await documentExists(chromeApi))) {
+        if (lifetime.holders === 0 && lifetime.open) {
+          lifetime.open = false;
           await chromeApi.offscreen.closeDocument();
         }
       }).catch(() => undefined);

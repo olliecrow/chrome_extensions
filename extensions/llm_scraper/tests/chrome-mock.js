@@ -76,6 +76,8 @@ export function createChromeMock() {
       ),
     },
     downloads: {
+      onChanged: { addListener: mock.fn(), removeListener: mock.fn() },
+      search: mock.fn(async () => [{ state: 'complete' }]),
       download: mock.fn(() => Promise.resolve(123)),
     },
     permissions: {

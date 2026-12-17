@@ -295,8 +295,9 @@ describe('Filename Generation', () => {
     assert.match(generateFilename('..example..com..'), /^example\.com_/);
     assert.match(generateFilename('--foo...bar--'), /^foo\.bar_/);
     assert.match(generateFilename('...---...'), /^scraped-pages_/);
-    const longDomain = `${'a'.repeat(179)}.b`;
-    assert.match(generateFilename(longDomain), new RegExp(`^${'a'.repeat(179)}_`));
+    assert.ok(generateFilename('a'.repeat(200)).startsWith(`${'a'.repeat(100)}_`));
+    const longDomain = `${'a'.repeat(99)}.b`;
+    assert.match(generateFilename(longDomain), new RegExp(`^${'a'.repeat(99)}_`));
   });
 });
 

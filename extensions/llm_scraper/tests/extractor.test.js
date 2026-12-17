@@ -12,6 +12,50 @@ function createDoc(bodyHtml, { url = 'https://example.com/page', headHtml = '' }
 }
 
 describe('extractPageContent Markdown conversion', () => {
+  test('never falls back to hidden text, even inside code or a hidden ancestor', () => {
+    const dom = createDoc(
+      `<div hidden><article>${'secret '.repeat(
+        100
+      )}</article></div><code><span aria-hidden="true">private</span></code>`
+    );
+    const doc = dom.window.document;
+    doc.title = '';
+    const result = extractPageContent(doc, 'https://reader:pass@example.com/page');
+    assert.equal(result.content, '');
+    assert.equal(result.title, 'https://example.com/page');
+    assert.equal(result.url, result.title);
+  });
+
+  test('passes resolved links through the Reader DOM without reparsing or collecting crawl links', () => {
+    const dom = createDoc('<main><a href="guide">Read</a></main>', {
+      url: 'chrome-extension://test/offscreen.html',
+    });
+    globalThis.window = dom.window;
+    try {
+      dom.window.Readability = class {
+        constructor(doc, { serializer }) {
+          this.content = serializer(doc.querySelector('main'));
+        }
+        parse() {
+          return {
+            title: this.content.querySelector('a').getAttribute('href'),
+            content: this.content,
+          };
+        }
+      };
+      const result = extractPageContent(
+        dom.window.document,
+        'https://example.com/docs/page',
+        false
+      );
+      assert.equal(result.title, 'https://example.com/docs/guide');
+      assert.equal(result.content, '[Read](<https://example.com/docs/guide>)');
+      assert.deepEqual(result.links, []);
+    } finally {
+      delete globalThis.window;
+    }
+  });
+
   test('demotes headings H1-H6 under page title', () => {
     const dom = createDoc(
       '<article><h1>One</h1><h2>Two</h2><h3>Three</h3><h4>Four</h4><h5>Five</h5><h6>Six</h6></article>'
@@ -256,7 +300,7 @@ describe('extractPageContent Markdown conversion', () => {
     }
   });
 
-  test('serializes Readability HTML content via inert template and falls back to textContent', () => {
+  test('serializes Readability HTML content from mocks and ignores unfiltered textContent', () => {
     const dom = createDoc('<main><p>Fallback</p></main>', {
       headHtml: '<base href="https://example.com/kb/">',
     });
@@ -291,8 +335,8 @@ describe('extractPageContent Markdown conversion', () => {
       };
 
       const textResult = extractPageContent();
-      assert.equal(textResult.title, 'Text Only');
-      assert.equal(textResult.content, 'Only text content is provided by Readability.');
+      assert.notEqual(textResult.title, 'Text Only');
+      assert.equal(textResult.content, 'Fallback');
     } finally {
       delete globalThis.window;
       delete globalThis.document;

@@ -2,42 +2,7 @@ import { isValidUrl, siteOrigins } from '../shared/utils.js';
 
 const MAX_DEBUG_LINES = 200;
 const COPY_FEEDBACK_MS = 2000;
-const STATUS_TONES = ['status-running', 'status-success', 'status-error', 'status-warning'];
-
-function inferStatusTone(text) {
-  const lower = String(text || '').toLowerCase();
-  if (!lower || lower === 'ready') {
-    return '';
-  }
-  if (lower.startsWith('scraping complete') || lower.includes('copied to clipboard')) {
-    return 'success';
-  }
-  if (lower.includes('error') || lower.includes('failed') || lower.includes('unavailable')) {
-    return 'error';
-  }
-  if (lower.includes('complete') || lower.includes('copied')) {
-    return 'success';
-  }
-  if (
-    lower.includes('stopped') ||
-    lower.includes('no pages saved') ||
-    lower.includes('not granted') ||
-    lower.includes('open a normal web page') ||
-    lower.includes('skipping') ||
-    lower.includes('no copyable')
-  ) {
-    return 'warning';
-  }
-  if (
-    lower.includes('starting') ||
-    lower.includes('scraping') ||
-    lower.includes('scraped') ||
-    lower.includes('stopping')
-  ) {
-    return 'running';
-  }
-  return '';
-}
+const STATUS_TONES = ['status-info', 'status-success', 'status-error', 'status-warning'];
 
 export function initPopup(doc, chromeApi) {
   let activeTab = null;
@@ -48,6 +13,7 @@ export function initPopup(doc, chromeApi) {
   let copying = false;
   let copyResetTimer = null;
   let copyRestoreStatus = null;
+  let currentTone = 'info';
   const logLines = [];
 
   function clearCopyResetTimer() {
@@ -57,12 +23,13 @@ export function initPopup(doc, chromeApi) {
     }
   }
 
-  function setStatus(text, tone = inferStatusTone(text), { keepCopyRestore = false } = {}) {
+  function setStatus(text, tone = 'info', { keepCopyRestore = false } = {}) {
     clearCopyResetTimer();
     if (!keepCopyRestore) {
       copyRestoreStatus = null;
     }
     const statusEl = doc.getElementById('status');
+    currentTone = tone;
     statusEl.textContent = text;
     if (statusEl.classList) {
       statusEl.classList.remove(...STATUS_TONES);
@@ -101,17 +68,16 @@ export function initPopup(doc, chromeApi) {
   }
 
   function updateCrawlUi() {
-    const crawlChecked = doc.getElementById('crawlMode').checked;
+    const crawlMode = doc.getElementById('crawlMode');
+    crawlMode.disabled = isRunning || starting;
+    const crawlChecked = crawlMode.checked;
     const warning = doc.getElementById('crawlWarning');
     if (warning) {
       warning.hidden = !crawlChecked;
     }
     const crawlSettings = doc.getElementById('crawlSettings');
     if (crawlSettings) {
-      crawlSettings.classList?.toggle('inactive', !crawlChecked);
-      if (crawlSettings.dataset) {
-        crawlSettings.dataset.active = crawlChecked ? 'true' : 'false';
-      }
+      crawlSettings.disabled = !crawlChecked || crawlMode.disabled;
     }
   }
 
@@ -171,6 +137,7 @@ export function initPopup(doc, chromeApi) {
 
   function setRunning(running) {
     isRunning = running;
+    updateCrawlUi();
     const validPage = Boolean(activeTab && isValidUrl(activeTab.url));
     doc.getElementById('startButton').disabled = running || !validPage;
     doc.getElementById('stopButton').disabled = !running;
@@ -180,7 +147,7 @@ export function initPopup(doc, chromeApi) {
     starting = false;
     setRunning(Boolean(response.running));
     if (response.status) {
-      setStatus(response.status);
+      setStatus(response.status, response.tone);
     }
     updateProgress(response);
     applyCopyAvailability(response);
@@ -196,22 +163,25 @@ export function initPopup(doc, chromeApi) {
       return;
     }
     const epoch = statusEpoch;
-    chromeApi.runtime.sendMessage({ action: 'status', tabId: activeTab.id }, (response) => {
-      if (epoch !== statusEpoch || starting) {
-        return;
+    chromeApi.runtime.sendMessage(
+      { action: 'status', tabId: activeTab.id, url: activeTab.url },
+      (response) => {
+        if (epoch !== statusEpoch || starting) {
+          return;
+        }
+        if (chromeApi.runtime.lastError) {
+          const error = chromeApi.runtime.lastError.message || 'Background connection failed';
+          starting = false;
+          setRunning(false);
+          addDebugLog(`Error reading status: ${error}`);
+          return;
+        }
+        if (!response || response.success === false) {
+          return;
+        }
+        applyStatusSnapshot(response, { restoreLogs });
       }
-      if (chromeApi.runtime.lastError) {
-        const error = chromeApi.runtime.lastError.message || 'Background connection failed';
-        starting = false;
-        setRunning(false);
-        addDebugLog(`Error reading status: ${error}`);
-        return;
-      }
-      if (!response || response.success === false) {
-        return;
-      }
-      applyStatusSnapshot(response, { restoreLogs });
-    });
+    );
   }
 
   function connectPort() {
@@ -230,7 +200,7 @@ export function initPopup(doc, chromeApi) {
     const currentPort = port;
     currentPort.onMessage.addListener((msg) => {
       if (msg.status) {
-        setStatus(msg.status);
+        setStatus(msg.status, msg.tone);
       }
       if ((msg.processed !== undefined && msg.total !== undefined) || msg.failed !== undefined) {
         updateProgress(msg);
@@ -239,6 +209,7 @@ export function initPopup(doc, chromeApi) {
         addDebugLog(msg.debug);
       }
       if (msg.done) {
+        starting = false;
         setRunning(false);
         applyCopyAvailability({
           running: false,
@@ -309,12 +280,12 @@ export function initPopup(doc, chromeApi) {
     starting = true;
     doc.getElementById('startButton').disabled = true;
 
-    const origins = siteOrigins(activeTab.url);
+    updateCrawlUi();
     const settings = readSettings();
     const tabId = activeTab.id;
     const startingUrl = activeTab.url;
 
-    chromeApi.permissions.request({ origins }, (granted) => {
+    function startTask(granted) {
       if (chromeApi.runtime.lastError || !granted) {
         starting = false;
         setRunning(false);
@@ -327,6 +298,10 @@ export function initPopup(doc, chromeApi) {
         connectPort();
       }
 
+      setRunning(true);
+      updateCopyButton(false, 'Available after scraping finishes');
+      updateProgress({ processed: 0, total: 0, failed: 0 });
+      addDebugLog('User pressed Start.');
       chromeApi.runtime.sendMessage(
         { action: 'start', tabId, startingUrl, settings },
         (response) => {
@@ -339,10 +314,6 @@ export function initPopup(doc, chromeApi) {
             return;
           }
           if (response?.success) {
-            setRunning(true);
-            updateCopyButton(false, 'Available after scraping finishes');
-            updateProgress({ processed: 0, total: 0, failed: 0 });
-            addDebugLog('User pressed Start. Task started...');
             return;
           }
           const error = response?.error || 'Unknown background error';
@@ -355,7 +326,13 @@ export function initPopup(doc, chromeApi) {
           setRunning(false);
         }
       );
-    });
+    }
+
+    if (settings.crawlMode) {
+      chromeApi.permissions.request({ origins: siteOrigins(startingUrl) }, startTask);
+    } else {
+      startTask(true);
+    }
   });
 
   doc.getElementById('stopButton').addEventListener('click', () => {
@@ -397,7 +374,7 @@ export function initPopup(doc, chromeApi) {
       }
       copying = true;
       chromeApi.runtime.sendMessage(
-        { action: 'get-last-markdown', tabId: activeTab.id },
+        { action: 'get-last-markdown', tabId: activeTab.id, url: activeTab.url },
         (response) => {
           if (chromeApi.runtime.lastError) {
             copying = false;
@@ -429,7 +406,7 @@ export function initPopup(doc, chromeApi) {
             .then(() => {
               const statusEl = doc.getElementById('status');
               if (copyRestoreStatus === null) {
-                copyRestoreStatus = statusEl.textContent;
+                copyRestoreStatus = { text: statusEl.textContent, tone: currentTone };
               }
               const restoreStatus = copyRestoreStatus;
               setStatus('Copied to clipboard', 'success', { keepCopyRestore: true });
@@ -439,7 +416,7 @@ export function initPopup(doc, chromeApi) {
                 const targetStatus = copyRestoreStatus ?? restoreStatus;
                 copyRestoreStatus = null;
                 if (statusEl.textContent === 'Copied to clipboard' && targetStatus !== null) {
-                  setStatus(targetStatus);
+                  setStatus(targetStatus.text, targetStatus.tone);
                 }
               }, COPY_FEEDBACK_MS);
               if (typeof copyResetTimer?.unref === 'function') {

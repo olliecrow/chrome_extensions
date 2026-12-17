@@ -9,13 +9,13 @@
   <h2>Scraper Settings</h2>
   <label><input type="checkbox" id="crawlMode"> Crawl sub-pages</label>
   <p id="crawlWarning" hidden>Crawl opens each link on this site. A link can change your account or log you out.</p>
-  <div id="crawlSettings" class="inactive" data-active="false">
-    <p class="crawl-settings-label">Crawl options (active when Crawl sub-pages is checked)</p>
+  <fieldset id="crawlSettings" disabled>
+    <legend>Crawl options</legend>
     <label>Max pages: <input type="number" id="maxPages" value="50" min="1" max="2000"></label>
     <label>Max depth (0 = unlimited): <input type="number" id="maxDepth" value="0" min="0" max="20"></label>
     <label>Concurrency: <input type="number" id="concurrency" value="3" min="1" max="15"></label>
     <label>Delay (ms): <input type="number" id="delay" value="0" min="0" max="60000"></label>
-  </div>
+  </fieldset>
   <button id="startButton">Start</button>
   <button id="stopButton" disabled>Stop</button>
   <button id="copyButton" disabled title="No Markdown output available to copy">Copy Markdown</button>
@@ -27,7 +27,7 @@
     (Failed: <span id="failed">0</span>)
     <progress id="progressBar" value="0" max="1"></progress>
   </div>
-  <div id="debugLog"></div>
+  <div id="debugLog" role="log" tabindex="0" aria-label="Scraper log"></div>
 
   <script type="module" src="popup.js"></script>
 </body>

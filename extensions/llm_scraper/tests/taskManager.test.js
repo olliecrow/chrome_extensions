@@ -81,7 +81,7 @@ describe('TaskManager', () => {
     );
   });
 
-  test('records logs and lastStatus even without subscribers and bounds summary cache to 20 tabs', () => {
+  test('records logs and lastStatus even without subscribers and bounds summary cache to 20 tabs', async () => {
     const manager = new TaskManager();
     const task = manager.createTask(1, 'https://example.com', {});
     manager.sendStatus(1, { status: 'Working hard', debug: 'Fetched root' });
@@ -90,10 +90,11 @@ describe('TaskManager', () => {
     assert.deepEqual(task.logs, ['Fetched root']);
 
     for (let tabId = 1; tabId <= 25; tabId += 1) {
-      manager.recordSummary(
-        tabId,
+      await manager.recordSummary(
+        { taskId: tabId, startingUrl: task.startingUrl },
         { status: `Done ${tabId}`, processed: 1, total: 1, failed: 0, skipped: 0, logs: [] },
-        `# Output ${tabId}`
+        `# Output ${tabId}`,
+        { get: async () => ({ url: task.startingUrl }) }
       );
     }
 
@@ -107,8 +108,17 @@ describe('TaskManager', () => {
     assert.equal(manager.getSummary(25), null);
     assert.equal(manager.getLastMarkdown(25), null);
 
-    manager.recordSummary('not-a-number', { status: 'Ignored' }, '# Ignored');
-    assert.equal(manager.getSummary('not-a-number'), null);
+    await manager.recordSummary(
+      { taskId: 26, startingUrl: task.startingUrl },
+      { status: 'Ignored' },
+      '# Ignored',
+      {
+        get: async () => {
+          throw new Error('closed');
+        },
+      }
+    );
+    assert.equal(manager.getSummary(26), null);
   });
 
   test('removes subscriber set when the only subscriber port throws on sendStatus', () => {
