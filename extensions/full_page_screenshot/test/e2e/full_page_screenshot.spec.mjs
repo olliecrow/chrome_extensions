@@ -547,3 +547,57 @@ test('downloads instead when neither the page nor the popup can copy', async () 
   expect(popup, 'copy popup is cleared after a failure').toBe('');
   ext.assertClean();
 });
+
+test('a newer copy keeps the clipboard; an older, slower copy downloads instead', async () => {
+  await launch({
+    [`${ORIGIN}/older`]: markerPage(3000, 5000),
+    [`${ORIGIN}/newer`]: markerPage(1280, 3000),
+  });
+  const older = ext.context.pages()[0];
+  await older.goto(`${ORIGIN}/older`);
+  const newer = await ext.context.newPage();
+  await newer.goto(`${ORIGIN}/newer`);
+  await clearClipboard();
+  await newer.bringToFront();
+  await spyOnFeedback();
+
+  // The older capture starts first, then waits at attach until the newer copy
+  // has finished, so it is always the slower of the two.
+  await ext.sw.evaluate(async (origin) => {
+    const tabs = await chrome.tabs.query({});
+    const tabAt = (path) => tabs.find((tab) => tab.url === `${origin}${path}`);
+    const olderTab = tabAt('/older');
+    let release;
+    const newerDone = new Promise((resolve) => {
+      release = resolve;
+    });
+    const attach = chrome.debugger.attach.bind(chrome.debugger);
+    chrome.debugger.attach = async (target, version) => {
+      if (target.tabId === olderTab.id) {
+        await newerDone;
+      }
+      return attach(target, version);
+    };
+    const olderJob = globalThis.fullPageScreenshot.run('copy-full', olderTab);
+    await globalThis.fullPageScreenshot.run('copy-full', tabAt('/newer'));
+    release();
+    await olderJob;
+  }, ORIGIN);
+
+  const clipboard = await readClipboardPng();
+  expect(pngHeader(clipboard), 'the newer image wins the clipboard').toMatchObject({
+    width: 1280,
+    height: 3000,
+  });
+  await expectCorners(clipboard);
+  const saved = await fs.readFile((await ext.waitForDownload()).path);
+  expect(pngHeader(saved), 'the older image is downloaded').toMatchObject({
+    width: 3000,
+    height: 5000,
+  });
+  await expectCorners(saved);
+  expect(await swGlobal('titles')).toContain(
+    'A newer screenshot took the clipboard, so this one was saved to Downloads.'
+  );
+  ext.assertClean();
+});

@@ -32,7 +32,8 @@ export function truncateUtf8(text, maxBytes) {
 
 /** Makes a page title safe to use as part of a file name. Returns '' when nothing usable remains. */
 export function sanitizeTitle(title, maxBytes = MAX_TITLE_BYTES) {
-  const trimEdges = (text) => text.replace(/^[\s.]+|[\s.]+$/gu, '');
+  // Joiners at the edges join nothing, so they go too; joiners inside emoji stay.
+  const trimEdges = (text) => text.replace(/^[\s.\u200C\u200D]+|[\s.\u200C\u200D]+$/gu, '');
   const cleaned = trimEdges(
     String(title ?? '')
       .normalize('NFC')

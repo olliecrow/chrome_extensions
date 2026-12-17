@@ -24,6 +24,7 @@ const DOWNLOAD_WAIT_MS = 25_000;
 const IN_PAGE_MS = 15_000;
 const IN_PAGE_MS_PER_BYTE = 1_000 / (10 * 1024 * 1024);
 const TOAST_MS = 2_500;
+const TOAST_LONG_MS = 5_000; // For warnings and notices, which take longer to read.
 const PAGE_CHANGED = 'The page changed during the capture, so the screenshot was discarded.';
 
 const JOBS = {
@@ -42,6 +43,12 @@ const MENU_ITEMS = [
 const busyTabs = new Set();
 // The capture waiting for copy.html to copy it, if any.
 let pendingCopy = null;
+// Goes up each time a copy job starts. Only the newest copy job may write to
+// the clipboard, so a slow older capture never replaces a newer screenshot.
+let clipboardGeneration = 0;
+// Tracks tabs with a live on-page toast (tabId -> expiry ms) so fresh captures
+// skip the removeToastInPage injection + 2x rAF roundtrip.
+const toastedTabs = new Map();
 
 const errorText = (error) => String(error?.message ?? error);
 
@@ -153,14 +160,12 @@ async function captureVisible(tab, signal) {
 
 /**
  * Cancels the capture if the tab navigates, reloads, closes, or is replaced,
- * or (after mustStayActive) stops being the active tab or leaves its window.
+ * or (with stayActive) stops being the active tab or leaves its window.
  * Call it before the job's first await, so no change can come before it.
  */
-function watchTarget(tab) {
+function watchTarget(tab, { stayActive }) {
   const controller = new AbortController();
   const cancel = () => controller.abort(new Error(PAGE_CHANGED));
-  // Until the job knows it captures the visible area, verify() checks these.
-  let stayActive = false;
   const onUpdated = (tabId, change) => {
     if (tabId === tab.id && (change.url !== undefined || change.status === 'loading')) {
       cancel();
@@ -178,10 +183,6 @@ function watchTarget(tab) {
   chrome.tabs.onDetached.addListener(onDetached);
   return {
     signal: controller.signal,
-    /** From now on, the tab must stay active in the window it started in. */
-    mustStayActive() {
-      stayActive = true;
-    },
     /** Throws if the tab no longer shows the page the job started on. */
     async verify() {
       controller.signal.throwIfAborted();
@@ -239,6 +240,7 @@ function showToastInPage(text, ms) {
     div { position: fixed; z-index: 2147483647; right: 16px; bottom: 16px; max-width: 360px;
       padding: 10px 14px; border-radius: 8px; background: #1f2937; color: #f9fafb;
       font: 500 14px/1.4 system-ui, sans-serif; box-shadow: 0 4px 16px rgb(0 0 0 / 30%);
+      pointer-events: none;
       opacity: 0; transform: translateY(8px); transition: opacity 160ms, transform 160ms; }
     div.shown { opacity: 1; transform: none; }
     @media (prefers-reduced-motion: reduce) { div { transition: none; transform: none; } }
@@ -246,14 +248,22 @@ function showToastInPage(text, ms) {
   root.adoptedStyleSheets = [sheet];
   const toast = document.createElement('div');
   toast.setAttribute('role', 'status');
-  toast.textContent = text;
   root.append(toast);
   document.documentElement.append(host);
   globalThis[key] = host;
-  requestAnimationFrame(() => toast.classList.add('shown'));
+  // Text added after the live region is in the page, so screen readers announce it.
+  requestAnimationFrame(() => {
+    toast.textContent = text;
+    toast.classList.add('shown');
+  });
   setTimeout(() => {
     toast.classList.remove('shown');
-    setTimeout(() => host.remove(), 200);
+    setTimeout(() => {
+      host.remove();
+      if (globalThis[key] === host) {
+        delete globalThis[key];
+      }
+    }, 200);
   }, ms);
 }
 
@@ -265,6 +275,10 @@ async function writeClipboardInPage(base64, deadlineMs) {
   const policy = document.permissionsPolicy ?? document.featurePolicy;
   if (policy && !policy.allowsFeature('clipboard-write')) {
     return { ok: false, error: 'The page blocks clipboard writes' };
+  }
+  // Before decoding, so a page without the API does not decode the PNG for nothing.
+  if (!navigator.clipboard?.write) {
+    return { ok: false, error: 'Clipboard API is unavailable' };
   }
   try {
     const blob = new Blob([Uint8Array.fromBase64(base64)], { type: 'image/png' });
@@ -435,25 +449,49 @@ function waitForDownload(id) {
   });
 }
 
-async function downloadPng(base64, filename) {
-  const id = await chrome.downloads.download({
-    url: `data:image/png;base64,${base64}`,
+/** Downloads shot.base64 and then releases it, so it is not kept while Chrome saves. */
+async function downloadPng(shot, filename) {
+  const started = chrome.downloads.download({
+    url: `data:image/png;base64,${shot.base64}`,
     filename,
     conflictAction: 'uniquify',
     saveAs: false,
   });
-  return waitForDownload(id);
+  shot.base64 = null;
+  return waitForDownload(await started);
 }
 
-/** Copies with the page, then the popup. Returns how it copied, or null if neither worked. */
-async function copy(tab, base64, notice) {
+const SUPERSEDED = 'superseded';
+
+/**
+ * Copies with the page, then the popup, while this job (generation) is still
+ * the newest copy job. Returns 'page' or 'popup' for how it copied, SUPERSEDED
+ * if a newer copy job owns the clipboard, or null if neither way worked.
+ */
+async function copy(tab, base64, notice, generation) {
+  const superseded = () => generation !== clipboardGeneration;
+  if (superseded()) {
+    return SUPERSEDED;
+  }
   if (await copyInPage(tab.id, base64)) {
     return 'page';
   }
+  // The popup opens over the active tab of the window, so the tab must still be it.
+  const current = await chrome.tabs.get(tab.id).catch(() => null);
+  if (superseded()) {
+    return SUPERSEDED;
+  }
+  if (!current?.active) {
+    console.warn('Clipboard unavailable: the tab is no longer active');
+    return null;
+  }
   try {
-    await copyInPopup(tab, base64, notice);
+    await copyInPopup(current, base64, notice);
     return 'popup';
   } catch (error) {
+    if (superseded()) {
+      return SUPERSEDED;
+    }
     console.warn('Clipboard unavailable:', errorText(error));
     return null;
   }
@@ -467,15 +505,16 @@ const STILL_SAVING = 'Download started (still saving)';
  * after Chrome reports it complete.
  * @returns {Promise<{ message: string, warning: boolean, pending: boolean, viaPopup: boolean }>}
  */
-async function deliver(job, tab, shot, filename, notice) {
-  const copiedBy = job.copy ? await copy(tab, shot.base64, notice) : null;
-  if (job.copy && !copiedBy) {
-    const state = await downloadPng(shot.base64, filename);
+async function deliver(job, tab, shot, filename, notice, generation) {
+  const copiedBy = job.copy ? await copy(tab, shot.base64, notice, generation) : null;
+  if (job.copy && (!copiedBy || copiedBy === SUPERSEDED)) {
+    const state = await downloadPng(shot, filename);
+    const [reason, saved] =
+      copiedBy === SUPERSEDED
+        ? ['A newer screenshot took the clipboard', 'this one was saved to Downloads']
+        : ['The clipboard was not available', 'the screenshot was downloaded instead'];
     return {
-      message:
-        state === 'complete'
-          ? 'The clipboard was not available, so the screenshot was downloaded instead'
-          : 'The clipboard was not available, so a download started instead (still saving)',
+      message: `${reason}, so ${state === 'complete' ? saved : 'a download started instead (still saving)'}`,
       warning: true,
       pending: state !== 'complete',
       viaPopup: false,
@@ -485,7 +524,7 @@ async function deliver(job, tab, shot, filename, notice) {
   if (job.download) {
     let state;
     try {
-      state = await downloadPng(shot.base64, filename);
+      state = await downloadPng(shot, filename);
     } catch (error) {
       if (!job.copy) {
         throw error;
@@ -529,30 +568,34 @@ async function run(command, clickedTab) {
   }
   busyTabs.add(tab.id);
   // Before any await, so a reload or window move during setup cancels the job.
-  const watch = watchTarget(tab);
-  if (JOBS[command]?.scope === 'visible') {
-    watch.mustStayActive();
-  }
+  // The default action is never a visible-area capture.
+  const watch = watchTarget(tab, { stayActive: JOBS[command]?.scope === 'visible' });
   const defaultTitle = chrome.runtime.getManifest().action.default_title;
   try {
-    await setStatus(tab.id, '…', 'Capturing…');
+    // Before the badge changes, so a page that cannot be captured never shows "…".
     const reason = restrictedReason(tab.url);
     if (reason) {
       throw new Error(reason);
     }
-    const settings = await loadSettings();
+    const [, settings] = await Promise.all([setStatus(tab.id, '…', 'Capturing…'), loadSettings()]);
     const job = JOBS[command === 'action' ? DEFAULT_ACTION_JOBS[settings.defaultAction] : command];
     if (!job) {
       throw new Error(`Unknown command: ${command}`);
     }
-    if (job.scope === 'visible') {
-      watch.mustStayActive();
+    let generation = null;
+    if (job.copy) {
+      generation = ++clipboardGeneration;
+      // An older copy still waiting in the popup must not write after this one.
+      pendingCopy?.finish(new Error('Replaced by a newer capture'));
     }
     let shot;
     try {
       await watch.verify();
-      await inPage(tab.id, {}, removeToastInPage);
-      await watch.verify();
+      if (Date.now() < (toastedTabs.get(tab.id) ?? 0)) {
+        toastedTabs.delete(tab.id);
+        await inPage(tab.id, {}, removeToastInPage);
+        await watch.verify();
+      }
       shot =
         job.scope === 'visible'
           ? await captureVisible(tab, watch.signal)
@@ -569,14 +612,16 @@ async function run(command, clickedTab) {
     const notice = shot.downscalePercent
       ? `Scaled to ${shot.downscalePercent}% to stay under the 120-megapixel limit.`
       : '';
-    const outcome = await deliver(job, tab, shot, filename, notice);
+    const outcome = await deliver(job, tab, shot, filename, notice, generation);
     shot = null; // Release the image before the feedback.
     const summary = [`${outcome.message}.`, notice].filter(Boolean).join(' ');
+    const explain = outcome.warning || outcome.pending;
     // The popup shows its own message for a copy-only job.
     if (settings.showToast && !(outcome.viaPopup && !job.download)) {
-      await inPage(tab.id, {}, showToastInPage, summary, TOAST_MS);
+      const ms = explain || notice ? TOAST_LONG_MS : TOAST_MS;
+      toastedTabs.set(tab.id, Date.now() + ms + 500);
+      await inPage(tab.id, {}, showToastInPage, summary, ms);
     }
-    const explain = outcome.warning || outcome.pending;
     await setStatus(tab.id, '', explain ? summary : notice || defaultTitle);
   } catch (error) {
     await setStatus(tab.id, '!', errorText(error));

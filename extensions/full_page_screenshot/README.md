@@ -18,7 +18,7 @@ Use Chrome 140 or later. No build is required.
 
 | Do this                                                                                   | Result                                                                                    |
 | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Click the toolbar button, or press **Alt+Shift+S**                                        | Runs the default action from Options: copy the full page (default), download it, or both. |
+| Click the toolbar button, or press **Alt+Shift+S** (**Option+Shift+S** on macOS)          | Runs the default action from Options: copy the full page (default), download it, or both. |
 | Right-click the toolbar button → **Copy full page**                                       | Copies the full page.                                                                     |
 | Right-click the toolbar button → **Copy visible area** (or the `copy-visible` shortcut)   | Copies only what is on screen. No debugger banner appears.                                |
 | Right-click the toolbar button → **Download full page** (or the `download-full` shortcut) | Saves `<page title> <YYYY-MM-DD HH.MM.SS>.png` to your downloads folder.                  |
@@ -51,7 +51,8 @@ the image and shows `!`.
    image, and says "Screenshot copied to the clipboard." If that also fails, or
    the image is too large to send to the popup (over 56 MiB as base64), the PNG
    downloads instead, so a capture is never lost. The button tooltip then says
-   so.
+   so. Only the newest copy writes to the clipboard: if you start a second copy
+   before the first one finishes, the first one is saved to Downloads instead.
 4. **Feedback.** When the copy or download finishes, a short toast on the page
    says what happened, for example "Full page copied and saved" (unless turned
    off). A toast from an earlier capture is removed before the next capture, so
@@ -65,8 +66,8 @@ over the debugger. It never runs script in the page through the debugger.
 
 ## Options
 
-- **Toolbar button and Alt+Shift+S:** Copy full page, Download full page, or
-  Copy and download full page.
+- **Toolbar button and Alt+Shift+S (Option+Shift+S on macOS):** Copy full
+  page, Download full page, or Copy and download full page.
 - **Full-page resolution:** Full device pixels (default; page zoom counts, so a
   page at 200% gives a 2x image) or 1x CSS pixels. Visible-area captures always
   use device pixels.
@@ -100,6 +101,10 @@ No host permissions, no content scripts, and no network access.
 - The page renders once at full height, so elements fixed to the viewport
   (sticky headers, chat buttons) appear once, where they are at the current
   scroll position, not on every screen.
+- Chromium renders the whole page in one tall frame for the capture. Heights
+  set in `vh` units can grow with that frame, so such a page can come out
+  taller than it looks. A right-to-left page that also scrolls sideways can
+  come out with the wrong width or height.
 - Very large pages take longer: a 108-megapixel page with no flat areas (a
   325 MB PNG) took about 23 s to download and 33 s to copy in tests.
 
@@ -121,9 +126,9 @@ display scaling), and Linux.
 
 1. Load the unpacked extension. Confirm the icon is sharp in the toolbar and on
    `chrome://extensions/`.
-2. Open a long article. Scroll to the middle. Press **Alt+Shift+S**. Confirm
-   the toast says "Full page copied", the debugger banner opens and closes, and
-   the scroll position does not change.
+2. Open a long article. Scroll to the middle. Press **Alt+Shift+S**
+   (**Option+Shift+S** on macOS). Confirm the toast says "Full page copied", the
+   debugger banner opens and closes, and the scroll position does not change.
 3. Paste into an image editor or document. Confirm the image shows the whole
    page from top to bottom, with no repeated sections, at the screen's full
    resolution (on Retina or 150% scaling: about 2x or 1.5x the CSS width).

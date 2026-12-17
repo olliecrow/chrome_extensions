@@ -19,7 +19,7 @@ async function showShortcuts() {
       const item = document.createElement('li');
       const keys = document.createElement('kbd');
       keys.textContent = command.shortcut || 'Not set';
-      item.append(keys, ` ${command.description || 'Run the default action'}`);
+      item.append(`${command.description || 'Run the default action'} — `, keys);
       return item;
     })
   );

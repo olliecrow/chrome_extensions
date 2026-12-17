@@ -38,6 +38,18 @@ test('removes invisible format characters such as right-to-left overrides', () =
   assert.equal(sanitizeTitle('zero\u200Bwidth'), 'zero width');
 });
 
+test('drops joiners at the edges but keeps them inside emoji sequences', () => {
+  assert.equal(sanitizeTitle('\u200D'), '');
+  assert.equal(sanitizeTitle('\u200C\u200D \u200C'), '');
+  assert.equal(sanitizeTitle('\u200Dtitle\u200C'), 'title');
+  assert.equal(sanitizeTitle(' \u200D. title .\u200D '), 'title');
+  assert.equal(sanitizeTitle('Family 👩‍👩‍👧‍👦 photo'), 'Family 👩‍👩‍👧‍👦 photo');
+  assert.equal(
+    screenshotFilename({ title: '\u200D', url: 'https://example.com/', date: DATE }),
+    'example.com 2026-12-17 09.05.03.png'
+  );
+});
+
 test('prefixes Windows reserved device names', () => {
   for (const reserved of ['CON', 'con', 'PRN', 'AUX', 'NUL', 'COM1', 'com9', 'LPT1', 'COM¹']) {
     assert.equal(sanitizeTitle(reserved), `_${reserved}`, reserved);
