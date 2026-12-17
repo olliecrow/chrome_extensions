@@ -19,6 +19,10 @@ const YOUTUBE_DOCUMENT_URL_PATTERNS = [
 
 let nextRequestId = 0;
 let batchExportInProgress = false;
+let progressTabId = null;
+const NON_RETRYABLE = new Set([
+  'ALREADY_RUNNING', 'NO_VIDEO', 'TAB_CLOSED', 'VIDEO_CHANGED', 'OUTPUT_FAILED', 'RATE_LIMITED'
+]);
 
 function createContextMenuItem(properties) {
   chrome.contextMenus.create(properties, () => {
@@ -126,7 +130,11 @@ chrome.commands?.onCommand?.addListener((command, tab) => {
 
 
 // Main function to execute transcript extraction with structured result
-async function runTranscriptAction(tab, mode = 'markdown', { showTabBadge = true } = {}) {
+async function runTranscriptAction(tab, mode = 'markdown', {
+  showTabBadge = true,
+  expectedVideoId = globalThis.YTTranscriptUrl.extractVideoId(tab?.url),
+  readyTab
+} = {}) {
   if (!tab || typeof tab.id !== 'number') {
     return { ok: false, code: 'INVALID_TAB', error: 'Invalid tab', filename: null };
   }
@@ -134,7 +142,7 @@ async function runTranscriptAction(tab, mode = 'markdown', { showTabBadge = true
   const tabId = tab.id;
   let liveTab;
   try {
-    liveTab = await chrome.tabs.get(tabId);
+    liveTab = readyTab ?? await chrome.tabs.get(tabId);
   } catch (error) {
     return {
       ok: false,
@@ -152,12 +160,19 @@ async function runTranscriptAction(tab, mode = 'markdown', { showTabBadge = true
     return { ok: false, code: 'NO_VIDEO', error: message, filename: null };
   }
 
-  if (!isSupportedYouTubeVideoUrl(liveTab.url)) {
+  const liveVideoId = globalThis.YTTranscriptUrl.extractVideoId(liveTab.url);
+  if (!liveVideoId) {
     const message = 'Export failed; open a supported YouTube video and try again';
     if (showTabBadge) {
       showBadge(tabId, '!', '#FF0000', 3000, message);
     }
     return { ok: false, code: 'NO_VIDEO', error: message, filename: null };
+  }
+
+  if (expectedVideoId && liveVideoId !== expectedVideoId) {
+    const message = 'Video changed before extraction';
+    if (showTabBadge) showBadge(tabId, '!', '#FF0000', 3000, message);
+    return { ok: false, code: 'VIDEO_CHANGED', error: message, filename: null };
   }
 
   if (activeOperations.has(tabId)) {
@@ -181,12 +196,13 @@ async function runTranscriptAction(tab, mode = 'markdown', { showTabBadge = true
       showBadge(tabId, '...', '#808080');
     }
 
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['lib/youtube-url.js', 'lib/transcript-parser.js', 'content.js']
-    });
-
-    const snapshot = await readPlayerSnapshot(tabId);
+    const [, snapshot] = await Promise.all([
+      chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['lib/youtube-url.js', 'lib/transcript-parser.js', 'content.js']
+      }),
+      readPlayerSnapshot(liveTab)
+    ]);
     const requestId = ++nextRequestId;
     extractionPromise = waitForExtraction(tabId, 45000, requestId);
 
@@ -194,6 +210,7 @@ async function runTranscriptAction(tab, mode = 'markdown', { showTabBadge = true
       type: 'START_EXTRACTION',
       mode,
       snapshot,
+      expectedVideoId: liveVideoId,
       requestId
     });
 
@@ -223,6 +240,7 @@ async function runTranscriptAction(tab, mode = 'markdown', { showTabBadge = true
     return {
       ok: false,
       code: errorCode,
+      noCaptions: error.noCaptions === true,
       error: errorMessage,
       filename: null
     };
@@ -256,20 +274,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   const tabId = sender.tab.id;
   const pending = pendingExtractions.get(tabId);
-  const hasRequestId = message.requestId !== undefined && message.requestId !== null;
-  const matchesPendingRequestId = Boolean(
-    pending &&
-    pending.requestId !== null &&
-    pending.requestId !== undefined &&
-    hasRequestId &&
-    message.requestId === pending.requestId
-  );
-
-  if (hasRequestId) {
-    if (!matchesPendingRequestId) {
-      return;
-    }
-  } else if (!isSupportedYouTubeVideoUrl(sender.url || sender.tab.url)) {
+  if (!pending) return;
+  if (pending.requestId != null) {
+    if (message.requestId !== pending.requestId) return;
+  } else if (message.requestId != null || !isSupportedYouTubeVideoUrl(sender.url || sender.tab.url)) {
     return;
   }
 
@@ -283,6 +291,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'EXTRACTION_ERROR': {
       const err = new Error(message.error?.message || 'Extraction failed');
       err.code = message.error?.code || 'EXTRACTION_FAILED';
+      err.noCaptions = message.error?.noCaptions === true;
       activeOperations.delete(tabId);
       settlePendingExtraction(tabId, err);
       sendResponse?.({ ok: true });
@@ -346,7 +355,7 @@ function formatProgressBadge(done, total) {
 
 function formatTabLabel(tab) {
   const rawTitle = typeof tab?.title === 'string'
-    ? tab.title.replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube$/, '').trim()
+    ? tab.title.replace(/^\(\d+\+?\)\s*/, '').replace(/\s*-\s*YouTube$/, '').trim()
     : '';
   if (rawTitle) {
     return rawTitle.length > 60 ? `${rawTitle.slice(0, 57)}...` : rawTitle;
@@ -377,7 +386,7 @@ async function exportAllYouTubeTabs() {
   if (batchExportInProgress) {
     try {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (activeTab && typeof activeTab.id === 'number') {
+      if (batchExportInProgress && typeof activeTab?.id === 'number' && activeTab.id !== progressTabId) {
         showBadge(activeTab.id, '⏳', '#0066CC', 2000, 'Batch export already in progress');
       }
     } catch {
@@ -407,6 +416,7 @@ async function exportAllYouTubeTabs() {
 
     // Show initial processing state on current tab
     const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    progressTabId = currentTab?.id;
     const showProgress = completed => {
       if (currentTab) {
         showBadge(
@@ -420,66 +430,57 @@ async function exportAllYouTubeTabs() {
     };
     showProgress(0);
 
-    // Process tabs one by one to ensure reliability
     let successCount = 0;
-    let failCount = 0;
     const failures = [];
+    const loaded = [];
+    const foreground = [];
+    for (const tab of youtubeTabs) {
+      const job = { tab, expectedVideoId: globalThis.YTTranscriptUrl.extractVideoId(tab.url) };
+      if (tab.discarded || tab.status !== 'complete') foreground.push(job);
+      else loaded.push(job);
+    }
 
-    for (let i = 0; i < youtubeTabs.length; i++) {
-      let tab = youtubeTabs[i];
+    async function processTab(job, activate) {
+      const { tab, expectedVideoId } = job;
       const showTabBadge = tab.id !== currentTab?.id;
-      if (activeOperations.has(tab.id)) {
-        failCount++;
-        failures.push({ title: formatTabLabel(tab), reason: 'Extraction already in progress' });
-        showProgress(i + 1);
-        continue;
-      }
-
-      let activated = false;
       try {
-        if (tab.discarded || tab.status !== 'complete') {
-          await chrome.tabs.update(tab.id, { active: true });
-          activated = true;
-          changedActiveTab = true;
-          await waitForTabReady(tab.id);
-          tab = await chrome.tabs.get(tab.id);
-        }
-
-        let result = await runTranscriptAction(tab, 'markdown', { showTabBadge });
-        const skipRetry = Boolean(
-          activated ||
-          tab.active === true ||
-          result.code === 'ALREADY_RUNNING' ||
-          result.code === 'NO_VIDEO' ||
-          result.code === 'TAB_CLOSED'
-        );
-
-        if (!result.ok && !skipRetry) {
+        if (activeOperations.has(tab.id)) throw new Error('Extraction already in progress');
+        let readyTab;
+        if (activate) {
           await chrome.tabs.update(tab.id, { active: true });
           changedActiveTab = true;
-          await waitForTabReady(tab.id);
-          tab = await chrome.tabs.get(tab.id);
-          result = await runTranscriptAction(tab, 'markdown', { showTabBadge });
+          readyTab = await waitForTabReady(tab.id);
         }
 
+        const result = await runTranscriptAction(tab, 'markdown', { showTabBadge, expectedVideoId, readyTab });
         if (result.ok) {
           successCount++;
+        } else if (!activate && !tab.active && !NON_RETRYABLE.has(result.code) &&
+                   !(result.code === 'NO_TRANSCRIPT' && result.noCaptions)) {
+          foreground.push(job);
+          return;
         } else {
-          failCount++;
           failures.push({ title: formatTabLabel(tab), reason: result.error || 'Extraction failed' });
         }
       } catch (error) {
-        failCount++;
         const reason = error?.message || 'Tab closed or failed to load';
         failures.push({ title: formatTabLabel(tab), reason });
-        if (showTabBadge) {
+        if (showTabBadge && !activeOperations.has(tab.id)) {
           showBadge(tab.id, '!', '#FF0000', 10000, reason);
         }
       }
-
-      showProgress(i + 1);
+      showProgress(successCount + failures.length);
     }
 
+    // Share a queue across workers. Only the foreground phase can switch tabs.
+    const queue = loaded.values();
+    async function worker() {
+      for (const job of queue) await processTab(job, false);
+    }
+    await Promise.all(Array.from({ length: Math.min(3, loaded.length) }, worker));
+    for (const job of foreground) await processTab(job, true);
+
+    const failCount = failures.length;
     // Show final summary on current tab
     if (currentTab) {
       console.log(`Export complete: ${successCount} succeeded, ${failCount} failed out of ${youtubeTabs.length} YouTube tabs`);
@@ -505,6 +506,7 @@ async function exportAllYouTubeTabs() {
 
   } catch (error) {
     console.error('Error in exportAllYouTubeTabs:', error);
+    if (progressTabId != null) showBadge(progressTabId, '!', '#FF0000', 10000, 'Batch export failed');
   } finally {
     for (const tab of changedActiveTab ? originallyActiveTabs : []) {
       if (typeof tab.id !== 'number') {
@@ -518,30 +520,34 @@ async function exportAllYouTubeTabs() {
       }
     }
 
+    progressTabId = null;
     batchExportInProgress = false;
   }
 }
 
-// Helper function to wait for tab to be ready
-async function waitForTabReady(tabId, timeout = 10000) {
-  const startTime = Date.now();
-  
-  while (Date.now() - startTime < timeout) {
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab.status === 'complete') {
-        return true;
-      }
-    } catch (error) {
-      // Tab might have been closed
-      throw new Error('Tab no longer exists');
-    }
-    
-    // Wait 100ms before checking again
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  
-  throw new Error('Tab failed to load within timeout');
+// Subscribe before reading the tab so completion or removal cannot race the read.
+function waitForTabReady(tabId, timeout = 10000) {
+  return new Promise((resolve, reject) => {
+    const finish = (tab, error) => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      if (error) reject(error);
+      else resolve(tab);
+    };
+    const onUpdated = (id, change, tab) => {
+      if (id === tabId && change.status === 'complete') finish(tab);
+    };
+    const onRemoved = id => {
+      if (id === tabId) finish(null, new Error('Tab no longer exists'));
+    };
+    const timer = setTimeout(() => finish(null, new Error('Tab failed to load within timeout')), timeout);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    chrome.tabs.get(tabId).then(tab => {
+      if (tab.status === 'complete') finish(tab);
+    }, () => onRemoved(tabId));
+  });
 }
 
 function settlePendingExtraction(tabId, error = null, result = undefined) {
@@ -582,27 +588,12 @@ function waitForExtraction(tabId, timeout = 30000, requestId = null) { // Defaul
   });
 }
 
-async function readPlayerSnapshot(tabId, timeoutMs = PLAYER_SNAPSHOT_TIMEOUT_MS) {
+async function readPlayerSnapshot(liveTab, timeoutMs = PLAYER_SNAPSHOT_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
-  let liveTab = await chrome.tabs.get(tabId);
-  if (!isSupportedYouTubeVideoUrl(liveTab?.url)) {
-    const error = new Error('Export failed; open a supported YouTube video and try again');
-    error.code = 'NO_VIDEO';
-    throw error;
-  }
-
+  const tabId = liveTab.id;
   const attempts = new URL(liveTab.url).pathname.startsWith('/embed/') ? 6 : 1;
   let snapshot = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    if (attempt > 0) {
-      liveTab = await chrome.tabs.get(tabId);
-      if (!isSupportedYouTubeVideoUrl(liveTab?.url)) {
-        const error = new Error('Export failed; open a supported YouTube video and try again');
-        error.code = 'NO_VIDEO';
-        throw error;
-      }
-    }
-
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
       return snapshot;
@@ -628,6 +619,7 @@ async function readPlayerSnapshot(tabId, timeoutMs = PLAYER_SNAPSHOT_TIMEOUT_MS)
         return snapshot;
       }
       snapshot = results?.[0]?.result || null;
+      if (snapshot?.hasTranscriptRows) return null;
     } catch {
       return null;
     } finally {
@@ -636,7 +628,7 @@ async function readPlayerSnapshot(tabId, timeoutMs = PLAYER_SNAPSHOT_TIMEOUT_MS)
       }
     }
 
-    if (snapshot?.captionTracks?.length) break;
+    if (snapshot !== null) break;
     if (attempt + 1 < attempts) {
       const sleepMs = Math.min(500, deadline - Date.now());
       if (sleepMs <= 0) break;
@@ -651,7 +643,14 @@ function playerSnapshot() {
   const response = player?.getPlayerResponse?.() ||
     document.querySelector('ytd-player')?.player_?.getPlayerResponse?.() ||
     player?.player_?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
-  if (!response?.videoDetails) return null;
+  if (!response?.videoDetails) {
+    if (!window.location.pathname.startsWith('/embed/')) return null;
+    // Embed pages can expose rows before the player API is ready.
+    const row = document.querySelector(
+      'ytd-engagement-panel-section-list-renderer:not([visibility="ENGAGEMENT_PANEL_VISIBILITY_HIDDEN"]) :is(transcript-segment-view-model, ytd-transcript-segment-renderer)'
+    );
+    return row?.textContent?.trim() ? { hasTranscriptRows: true } : null;
+  }
   const details = response.videoDetails;
   const micro = response.microformat?.playerMicroformatRenderer || {};
   function params(root) {

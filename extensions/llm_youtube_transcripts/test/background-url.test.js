@@ -11,7 +11,19 @@ let runtimeInstalledListener;
 let runtimeStartupListener;
 let contextMenuClickListener;
 let commandListener;
-let tabsRemovedListener;
+function tabEvent() {
+  const listeners = new Set();
+  return {
+    listeners,
+    addListener: listener => listeners.add(listener),
+    removeListener: listener => listeners.delete(listener),
+    dispatch: (...args) => { for (const listener of listeners) listener(...args); }
+  };
+}
+
+function tabsRemovedListener(id) {
+  context.chrome.tabs.onRemoved.dispatch(id);
+}
 
 const context = {
   chrome: {
@@ -53,7 +65,8 @@ const context = {
     },
     scripting: { executeScript() {} },
     tabs: {
-      onRemoved: { addListener(listener) { tabsRemovedListener = listener; } },
+      onRemoved: tabEvent(),
+      onUpdated: tabEvent(),
       query() {}
     }
   },
@@ -374,18 +387,11 @@ test('runTranscriptAction re-fetches live tab URL to prevent TOCTOU injection an
   assert.equal(vm.runInContext('badgeTimers.has(801)', context), true, 'missing-URL badge must schedule auto-clear timer');
   assert.match(titles.at(-1).title, /unavailable/i);
 
-  // Case 3: tab navigates off YouTube after content.js injection, before readPlayerSnapshot MAIN-world execution.
-  let getCalls = 0;
-  context.chrome.tabs.get = async () => {
-    getCalls++;
-    if (getCalls === 1) return staleTab;
-    return { id: 801, url: 'https://example.com/' };
-  };
-  const midRace = await context.runTranscriptAction(staleTab);
-  assert.equal(midRace.ok, false);
-  assert.equal(midRace.code, 'NO_VIDEO');
-  assert.equal(scriptCalls.length, 1);
-  assert.equal(scriptCalls[0].world, undefined, 'must not run MAIN-world executeScript after tab navigated away');
+  // A different supported video is still the wrong target.
+  context.chrome.tabs.get = async () => ({ ...staleTab, url: 'https://youtu.be/dQw4w9WgXcQ' });
+  const changed = await context.runTranscriptAction(staleTab);
+  assert.equal(changed.code, 'VIDEO_CHANGED');
+  assert.equal(scriptCalls.length, 0);
 });
 
 test('readPlayerSnapshot handles executeScript rejection/timeout non-fatally and propagates closed-tab error', async () => {
@@ -416,7 +422,7 @@ test('readPlayerSnapshot handles executeScript rejection/timeout non-fatally and
   try {
     context.chrome.scripting.executeScript = () => new Promise(() => {});
     const started = Date.now();
-    const timedOutSnap = await context.readPlayerSnapshot(811, 30);
+    const timedOutSnap = await context.readPlayerSnapshot(videoTab, 30);
     assert.equal(timedOutSnap, null);
     assert.ok(Date.now() - started < 500, 'bounded snapshot timeout must resolve promptly');
 
@@ -443,7 +449,7 @@ test('readPlayerSnapshot handles executeScript rejection/timeout non-fatally and
 
   // 4. chrome.tabs.get failure (closed tab) still throws.
   context.chrome.tabs.get = async () => { throw new Error('No tab with id: 811'); };
-  await assert.rejects(context.readPlayerSnapshot(811, 50), /No tab with id/);
+  assert.equal((await context.runTranscriptAction(videoTab)).code, 'TAB_CLOSED');
 });
 
 test('requestId correlation ignores stale messages, acks completion, and prevents post-export navigation double download', async () => {
@@ -470,6 +476,11 @@ test('requestId correlation ignores stale messages, acks completion, and prevent
       disconnect() {}
     });
 
+    // A missing ID cannot complete a numbered request, even from the correct tab.
+    for (const type of ['EXTRACTION_ERROR', 'EXTRACTION_SUCCESS']) {
+      runtimeMessageListener({ type }, { id: 'test-extension', frameId: 0, tab }, () => assert.fail('missing ID'));
+      assert.equal(vm.runInContext('pendingExtractions.has(821)', context), true);
+    }
     // Stale requestId must be ignored.
     let staleAck = null;
     runtimeMessageListener(
@@ -584,8 +595,8 @@ test('batch export displays busy badge on concurrent trigger, live progress, ski
 
   // 2. Skip redundant activation retry when tab.active === true, or result.code === ALREADY_RUNNING / NO_VIDEO;
   //    verify live progress badge + #FF0000 when 0 succeed + tooltip with skipped duplicates and up to 3 failures (+N more).
-  const tabActive = { id: 901, active: true, status: 'complete', title: 'Active Vid - YouTube', url: 'https://www.youtube.com/watch?v=kxpbdFMgPJ4' };
-  const tabDup = { id: 902, active: false, status: 'complete', title: 'Active Vid - YouTube', url: 'https://youtu.be/kxpbdFMgPJ4' };
+  const tabActive = { id: 901, active: true, status: 'complete', title: '(9+) Active Vid - YouTube', url: 'https://www.youtube.com/watch?v=kxpbdFMgPJ4' };
+  const tabDup = { id: 902, active: false, status: 'complete', title: '(9+) Active Vid - YouTube', url: 'https://youtu.be/kxpbdFMgPJ4' };
   const tabRunning = { id: 903, active: false, status: 'complete', title: 'Running Vid - YouTube', url: 'https://www.youtube.com/watch?v=hzA0sE7GVcU' };
   const tabNoVideo = { id: 904, active: false, status: 'complete', title: 'Navigated Vid - YouTube', url: 'https://www.youtube.com/watch?v=E6QjMPa3KcM' };
   const tabFail4 = { id: 905, active: false, status: 'complete', title: 'Fourth Fail - YouTube', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' };
@@ -746,6 +757,7 @@ test('registerContextMenus registers action and host-restricted YouTube page men
 
 test('page context menu items and keyboard commands route to markdown, clipboard, and batch export', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.permissions.slice().sort(), ['clipboardWrite', 'contextMenus', 'scripting']);
   assert.deepEqual(Object.keys(manifest.commands).sort(), ['copy-current', 'export-all', 'export-current']);
   for (const cmd of Object.values(manifest.commands)) {
     assert.equal(Object.prototype.hasOwnProperty.call(cmd, 'suggested_key'), false, 'commands must not force suggested_key');
@@ -877,4 +889,133 @@ test('batch export skips activation retry when attempt 1 fails with TAB_CLOSED',
   assert.match(finalTitle, /^0 of 2 transcripts exported\n/);
   assert.match(finalTitle, /- Closing Video: Tab closed/);
   assert.match(finalTitle, /- Gone Video: No tab with id: 922/);
+});
+
+test('batch runs three loaded tabs at once before sequential activation and restoration', async () => {
+  const tabs = Array.from({ length: 6 }, (_, id) => ({
+    id, url: 'https://youtu.be/abcdefghij' + id, status: 'complete', discarded: id < 2
+  }));
+  const original = { id: 10 };
+  let running = 0;
+  let peak = 0;
+  const events = [];
+  context.chrome.tabs.query = async query => query.active ? [original] : tabs;
+  context.chrome.tabs.get = async id => ({ ...tabs[id], discarded: false });
+  context.chrome.tabs.update = async id => events.push('activate ' + id);
+  context.chrome.scripting.executeScript = async () => [];
+  context.chrome.tabs.sendMessage = async (id, message) => {
+    peak = Math.max(peak, ++running);
+    await new Promise(resolve => setImmediate(resolve));
+    running--;
+    const retry = id === 2 && !events.includes('done 2');
+    events.push('done ' + id);
+    runtimeMessageListener({
+      type: retry ? 'EXTRACTION_ERROR' : 'EXTRACTION_SUCCESS',
+      requestId: message.requestId, error: { code: 'NO_TRANSCRIPT' }
+    }, { id: 'test-extension', frameId: 0, tab: tabs[id] });
+  };
+  await context.exportAllYouTubeTabs();
+  assert.equal(peak, 3);
+  assert.deepEqual(events.slice(0, 4).sort(), ['done 2', 'done 3', 'done 4', 'done 5']);
+  assert.deepEqual(events.slice(4), [
+    'activate 0', 'done 0', 'activate 1', 'done 1', 'activate 2', 'done 2', 'activate 10'
+  ]);
+});
+
+test('batch skips activation on terminal errors and confirmed missing captions', async () => {
+  const tab = { id: 12, status: 'complete', url: 'https://youtu.be/abcdefghijk' };
+  const activated = [];
+  const attempts = [];
+  context.chrome.tabs.query = async query => query.active ? [{ id: 13 }] : [tab];
+  context.chrome.tabs.get = async () => tab;
+  context.chrome.tabs.update = async id => activated.push(id);
+  context.chrome.scripting.executeScript = async () => [];
+  for (const code of ['VIDEO_CHANGED', 'OUTPUT_FAILED', 'RATE_LIMITED', 'NO_TRANSCRIPT']) {
+    context.chrome.tabs.sendMessage = async (id, message) => {
+      attempts.push(message.expectedVideoId);
+      runtimeMessageListener({
+        type: 'EXTRACTION_ERROR', requestId: message.requestId,
+        error: { code, noCaptions: code === 'NO_TRANSCRIPT' }
+      }, { id: 'test-extension', frameId: 0, tab });
+    };
+    await context.exportAllYouTubeTabs();
+  }
+  assert.deepEqual(activated, []);
+  assert.deepEqual(attempts, Array(4).fill('abcdefghijk'));
+});
+
+test('activation cannot replace the video originally requested for retry', async () => {
+  const tab = { id: 14, status: 'complete', url: 'https://youtu.be/abcdefghijk' };
+  const attempts = [];
+  context.chrome.tabs.query = async query => query.active ? [{ id: 15 }] : [tab];
+  context.chrome.tabs.get = async () => tab;
+  context.chrome.tabs.update = async () => { tab.url = 'https://youtu.be/kxpbdFMgPJ4'; };
+  context.chrome.scripting.executeScript = async () => [];
+  context.chrome.tabs.sendMessage = async (id, message) => {
+    attempts.push(message.expectedVideoId);
+    throw new Error('Retry in foreground');
+  };
+  await context.exportAllYouTubeTabs();
+  assert.deepEqual(attempts, ['abcdefghijk']);
+});
+
+test('tab readiness listens for completion or removal and releases listeners', async () => {
+  const { onUpdated, onRemoved } = context.chrome.tabs;
+  let reads = 0;
+  context.chrome.tabs.get = async () => { reads++; return { status: 'loading' }; };
+  const ready = context.waitForTabReady(42);
+  const tab = { id: 42, status: 'complete' };
+  onUpdated.dispatch(43, { status: 'complete' }, { id: 43 });
+  onUpdated.dispatch(42, { status: 'complete' }, tab);
+  assert.equal(await ready, tab);
+  const closed = context.waitForTabReady(42);
+  onRemoved.dispatch(42);
+  await assert.rejects(closed, /no longer exists/);
+  assert.equal(reads, 2);
+  assert.equal(onUpdated.listeners.size, 0);
+  assert.equal(onRemoved.listeners.size, 1);
+});
+
+test('embed injection and snapshot overlap and stop after one snapshot without captions', async () => {
+  const tab = { id: 16, url: 'https://www.youtube.com/embed/abcdefghijk' };
+  let reads = 0;
+  let snapshots = 0;
+  let finishInjection;
+  context.chrome.tabs.get = async () => { reads++; return tab; };
+  context.chrome.scripting.executeScript = async options => {
+    if (options.files) return new Promise(resolve => { finishInjection = resolve; });
+    snapshots++;
+    finishInjection();
+    return [{ result: { videoId: 'abcdefghijk', captionTracks: [] } }];
+  };
+  context.chrome.tabs.sendMessage = async (id, message) => runtimeMessageListener(
+    { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+    { id: 'test-extension', frameId: 0, tab }
+  );
+  assert.equal(await context.executeTranscriptAction(tab), true);
+  assert.equal(reads, 1);
+  assert.equal(snapshots, 1);
+});
+
+test('concurrent batch clicks preserve progress and an outer exception replaces it with a timed error', async () => {
+  const tab = { id: 17, status: 'complete', url: 'https://youtu.be/abcdefghijk' };
+  const badges = [];
+  context.chrome.tabs.query = async () => [tab];
+  context.chrome.tabs.get = async () => tab;
+  context.chrome.scripting.executeScript = async () => [];
+  context.chrome.action.setBadgeText = ({ text }) => badges.push(text);
+  context.chrome.tabs.sendMessage = async (id, message) => {
+    await context.exportAllYouTubeTabs();
+    runtimeMessageListener({ type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+      { id: 'test-extension', frameId: 0, tab });
+  };
+  const saved = context.buildBatchSummaryTooltip;
+  context.buildBatchSummaryTooltip = () => { throw new Error('summary failed'); };
+  try {
+    await context.exportAllYouTubeTabs();
+    assert.deepEqual(badges, ['0/1', '1/1', '!']);
+    assert.equal(vm.runInContext('badgeTimers.has(17)', context), true);
+  } finally {
+    context.buildBatchSummaryTooltip = saved;
+  }
 });

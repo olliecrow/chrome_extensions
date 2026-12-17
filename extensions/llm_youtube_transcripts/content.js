@@ -66,6 +66,7 @@
         signal: controller.signal,
         redirect: 'error'
       });
+      if (!response.ok) return response;
       const body = await response.text();
       return { ok: response.ok, status: response.status, text: async () => body, json: async () => JSON.parse(body) };
     } catch (error) {
@@ -162,11 +163,11 @@
         return;
       }
       const mode = message.mode || 'markdown';
-      void performExtraction(mode, message.snapshot, message.requestId);
+      void performExtraction(mode, message.snapshot, message.requestId, message.expectedVideoId);
     }
   }
   
-  async function performExtraction(mode, snapshot, requestId) {
+  async function performExtraction(mode, snapshot, requestId, expectedVideoId) {
     extractionInProgress = true;
     currentSnapshot = acceptSnapshot(snapshot);
     cachedPlayerResponse = null;
@@ -187,6 +188,9 @@
       heartbeat = setInterval(ping, 20000);
 
       const videoId = extractVideoId();
+      if (expectedVideoId != null && videoId !== expectedVideoId) {
+        throw new ExtensionError('Video changed before extraction', 'VIDEO_CHANGED');
+      }
       if (!videoId) {
         throw new ExtensionError('No video found on this page', 'NO_VIDEO');
       }
@@ -201,7 +205,12 @@
         throw new ExtensionError('Video changed during extraction', 'VIDEO_CHANGED');
       }
       if (!transcript) {
-        throw new ExtensionError('No transcript available for this video', 'NO_TRANSCRIPT');
+        const error = new ExtensionError('No transcript available for this video', 'NO_TRANSCRIPT');
+        const tracks = cachedPlayerResponse?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+        error.noCaptions = Array.isArray(tracks) && tracks.length === 0 &&
+          !currentSnapshot?.transcriptParams && !findTranscriptParams(cachedPlayerResponse) &&
+          !findTranscriptParams(await getInitialData());
+        throw error;
       }
 
       const output = formatOutput({
@@ -262,6 +271,7 @@
           mode: extractionMode
         }
       };
+      if (error.noCaptions) errorPayload.error.noCaptions = true;
       if (requestId !== undefined) {
         errorPayload.requestId = requestId;
       }
@@ -306,7 +316,7 @@
       // Required: title
       metadata.title = playerResponse?.videoDetails?.title;
       if (!metadata.title) {
-        metadata.title = document.title?.replace(/^\(\d+\)\s*/, '').replace(/ - YouTube$/, '').trim() ||
+        metadata.title = document.title?.replace(/^\(\d+\+?\)\s*/, '').replace(/ - YouTube$/, '').trim() ||
           document.querySelector('h1.ytd-watch-metadata yt-formatted-string, h2.ytd-reel-player-header-renderer')?.textContent?.trim();
       }
       
@@ -373,11 +383,13 @@
     ];
 
     let networkTimeout = null;
+    let rateLimit = null;
     let truncatedDomTranscript = null;
     for (const method of methods) {
       if (videoId && extractVideoId() !== videoId) {
         throw new ExtensionError('Video changed during extraction', 'VIDEO_CHANGED');
       }
+      if (method === extractFromTimedText && rateLimit) continue;
       if (method === extractFromVisibleText && truncatedDomTranscript) {
         console.debug('Falling back to truncated DOM transcript');
         return truncatedDomTranscript;
@@ -404,6 +416,7 @@
         }
         // A later method can still succeed after a network timeout.
         if (error?.code === 'NETWORK_TIMEOUT') networkTimeout = error;
+        if (error?.code === 'RATE_LIMITED') rateLimit = error;
         if (!isExpectedExtractionMiss(error)) {
           const message = typeof error?.message === 'string' ? error.message : 'Unknown extraction error';
           console.warn(`Method ${method.name} failed:`, message);
@@ -414,6 +427,7 @@
     if (truncatedDomTranscript) {
       return truncatedDomTranscript;
     }
+    if (rateLimit) throw rateLimit;
     if (networkTimeout) throw networkTimeout;
     return null;
   }
@@ -454,11 +468,10 @@
           }, NETWORK_TIMEOUT_MS);
 
           if (!response.ok) {
-            const httpError = new Error(`Caption fetch failed: ${response.status}`);
             if (response.status === 429) {
-              throw httpError;
+              throw new ExtensionError('YouTube rate limit reached (HTTP 429). Try again later.', 'RATE_LIMITED');
             }
-            lastError = httpError;
+            lastError = new Error(`Caption fetch failed: ${response.status}`);
             continue;
           }
 
@@ -485,7 +498,7 @@
             source: 'captionTracks'
           };
         } catch (error) {
-          if (error?.code === 'NETWORK_TIMEOUT' || error?.message === 'Caption fetch failed: 429') {
+          if (error?.code === 'NETWORK_TIMEOUT' || error?.code === 'RATE_LIMITED') {
             throw error;
           }
           lastError = error;
@@ -495,6 +508,12 @@
       throw lastError || new Error('No valid caption track URL');
   }
   
+  function youtubeApiOrigin() {
+    const { origin } = window.location;
+    return urlHelpers.YOUTUBE_HOSTS.some(host => origin === 'https://' + host)
+      ? origin : 'https://www.youtube.com';
+  }
+
   async function extractFromInnertube() {
       const config = await getYouTubeConfig();
       
@@ -522,7 +541,7 @@
       
       // Make API request
       const response = await fetchWithTimeout(
-        `https://www.youtube.com/youtubei/v1/get_transcript?key=${encodeURIComponent(config.apiKey)}`,
+        `${youtubeApiOrigin()}/youtubei/v1/get_transcript?key=${encodeURIComponent(config.apiKey)}`,
         {
           method: 'POST',
           headers: {
@@ -552,7 +571,7 @@
   async function extractFromTimedText(videoId) {
       const lang = document.documentElement.lang?.split('-')[0] || 'en';
       
-      const url = `https://www.youtube.com/api/timedtext?lang=${encodeURIComponent(lang)}&v=${encodeURIComponent(videoId)}`;
+      const url = `${youtubeApiOrigin()}/api/timedtext?lang=${encodeURIComponent(lang)}&v=${encodeURIComponent(videoId)}`;
       
       const response = await fetchWithTimeout(url, {
         credentials: 'include'
@@ -618,6 +637,13 @@
     };
   }
 
+  function queryCandidates(selector) {
+    if (typeof document.querySelectorAll !== 'function') {
+      return [document.querySelector(selector)].filter(Boolean);
+    }
+    return document.querySelectorAll(selector);
+  }
+
   async function extractFromDOM(videoId) {
     const selectors = transcriptDomSelectors();
     const segmentSelector = selectors.segments.join(', ');
@@ -631,16 +657,7 @@
       const seen = new Set();
       const visiblePanels = [];
       for (const selector of selectors.panels) {
-        const candidates = [];
-        const matched = typeof document.querySelectorAll === 'function' ? document.querySelectorAll(selector) : null;
-        if (matched && matched.length) {
-          candidates.push(...Array.from(matched));
-        }
-        const single = document.querySelector(selector);
-        if (single) {
-          candidates.push(single);
-        }
-        for (const candidate of candidates) {
+        for (const candidate of queryCandidates(selector)) {
           if (!candidate || seen.has(candidate) || typeof candidate.querySelectorAll !== 'function' || isHiddenPanel(candidate)) {
             continue;
           }
@@ -668,8 +685,7 @@
           if (expand?.getClientRects?.().length) {
             triggerClick(expand);
             expandedDescription = true;
-            await new Promise(resolve => setTimeout(resolve, 200));
-            trigger = findTranscriptTrigger();
+            trigger = await waitForElement('transcript trigger', 200, findTranscriptTrigger, document.body);
           }
         }
         if (!trigger) throw new Error('No transcript button available for this video');
@@ -732,10 +748,18 @@
       try {
         if (isScrollableContainer(scroller) && originalScroll > 0) {
           scroller.scrollTop = 0;
+          await new Promise(resolve => setTimeout(resolve, SCROLL_SETTLE_MS));
         }
         collectCurrentRows();
 
-        if (!truncated && isScrollableContainer(scroller)) {
+        // A virtual list leaves space below its last mounted row.
+        const reachesBottom = () => {
+          const last = segments[segments.length - 1]?.getBoundingClientRect?.();
+          const box = scroller.getBoundingClientRect?.();
+          return last && box && last.bottom - box.top - (scroller.clientTop || 0) +
+            scroller.scrollTop >= scroller.scrollHeight - 1;
+        };
+        if (!truncated && isScrollableContainer(scroller) && !reachesBottom()) {
           while (true) {
             const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
             if (scroller.scrollTop >= maxScrollTop) {
@@ -753,6 +777,7 @@
 
             if (!advanced) {
               collectCurrentRows();
+              truncated = true;
               break;
             }
 
@@ -770,12 +795,13 @@
 
             unchanged = rows.size === countBefore ? unchanged + 1 : 0;
             if (unchanged >= 2) {
+              truncated = scroller.scrollTop < scroller.scrollHeight - scroller.clientHeight;
               break;
             }
           }
         }
       } finally {
-        scroller.scrollTop = originalScroll;
+        if (scroller.scrollTop !== originalScroll) scroller.scrollTop = originalScroll;
       }
 
       if (truncated) {
@@ -831,37 +857,24 @@
     return lines.length ? { transcript: lines.join('\n'), source: 'visibleText' } : null;
   }
 
-  async function waitForElement(selector, timeout = 5000) {
-    const findVisibleMatch = () => {
-      if (typeof document.querySelectorAll === 'function') {
-        const matches = document.querySelectorAll(selector);
-        if (matches && matches.length) {
-          for (const match of matches) {
-            const parentPanel = match.closest?.('ytd-engagement-panel-section-list-renderer');
-            if (parentPanel?.getAttribute?.('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN') {
-              return match;
-            }
-          }
-          return null;
-        }
+  function findVisibleElement(selector) {
+    for (const match of queryCandidates(selector)) {
+      const parentPanel = match.closest?.('ytd-engagement-panel-section-list-renderer');
+      if (parentPanel?.getAttribute?.('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN') {
+        return match;
       }
-      const element = document.querySelector(selector);
-      if (!element) {
-        return null;
-      }
-      const parentPanel = element.closest?.('ytd-engagement-panel-section-list-renderer');
-      if (parentPanel?.getAttribute?.('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN') {
-        return null;
-      }
-      return element;
-    };
+    }
+    return null;
+  }
 
+  async function waitForElement(selector, timeout = 5000, find = findVisibleElement, root) {
+    const findVisibleMatch = () => find(selector);
     const initial = findVisibleMatch();
     if (initial) {
       return initial;
     }
 
-    const observeRoot =
+    const observeRoot = root ||
       document.querySelector?.('#panels') ||
       document.querySelector?.('ytd-engagement-panel-section-list-renderer')?.parentElement ||
       document.body;
@@ -904,14 +917,15 @@
         if (settled || coalesceId !== null) {
           return;
         }
-        coalesceId = setTimeout(check, 50);
+        check();
+        if (!settled) coalesceId = setTimeout(check, 50);
       });
 
       observer.observe(observeRoot, {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['visibility']
+        attributeFilter: root ? ['hidden', 'class', 'style', 'aria-label', 'title'] : ['visibility']
       });
 
       timeoutId = setTimeout(() => {
@@ -953,9 +967,7 @@
     ];
 
     for (const selector of directSelectors) {
-      const matched = typeof document.querySelectorAll === 'function' ? document.querySelectorAll(selector) : null;
-      const candidates = matched && matched.length ? Array.from(matched) : [document.querySelector(selector)].filter(Boolean);
-      for (const candidate of candidates) {
+      for (const candidate of queryCandidates(selector)) {
         if (candidate && !isCloseOrDismissControl(candidate) && candidate.getClientRects?.().length) {
           return candidate;
         }

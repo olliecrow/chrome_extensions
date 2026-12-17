@@ -23,7 +23,7 @@ Use Chrome 120 or later. No build is required.
 - Automatic tab switching when needed so extraction can run, restoring previously active tabs afterward.
 - Transcript text stays in the browser and is written to a local file or the clipboard.
   The visible transcript panel is read first. Caption and transcript requests run
-  only when that panel has no rows. They use the open YouTube session and do not
+  only when that panel is missing, empty, or incomplete. They use the open YouTube session and do not
   send the transcript to another server.
 - Multiple extraction paths for better reliability, including page-language and manual-caption preference across up to 3 ranked caption tracks.
 - Markdown output with metadata like title, channel, and links.
@@ -44,9 +44,10 @@ Each `VIDEO_ID` must be an 11-character YouTube video ID.
 1. Open the videos you want in separate tabs.
 2. Left click the extension icon, right click the icon and choose Export All Open YouTube Transcripts, or trigger your configured `export-all` shortcut.
 3. Duplicate tabs pointing to the same video ID are deduplicated automatically (preferring active, loaded tabs).
-4. Markdown files download. A tab activates only if it is discarded, still loading, or its first extraction attempt fails.
-5. Badge text shows live progress (`done/total` when 4 characters or fewer, otherwise the completed count). Clicking again while a batch is running shows a brief busy badge (`⏳`).
-6. When finished, the badge color indicates outcome (green when all succeed, orange on partial failure, red when none succeed), and the tooltip lists the exported count, skipped duplicates (if any), and up to 3 failed tab titles and reasons (`+N more`).
+4. The extension processes up to three loaded tabs at once. It then activates discarded or loading tabs and retries eligible failures one tab at a time. It skips retries for changed videos, output errors, confirmed missing captions, and caption rate limits.
+5. If the extension switches tabs, it tries to restore the original active tab in each open window. This can override a tab selection you made during the export.
+6. Badge text shows live progress (`done/total` when 4 characters or fewer, otherwise the completed count). A second click keeps the progress badge on the original tab. On another tab it shows a brief busy badge (`⏳`).
+7. When finished, the badge color indicates outcome (green when all succeed, orange on partial failure, red when none succeed), and the tooltip lists the exported count, skipped duplicates (if any), and up to 3 failed tab titles and reasons (`+N more`).
 
 ### Export only the current tab as Markdown
 
@@ -68,6 +69,8 @@ No default key bindings are forced. To bind any command, open `chrome://extensio
 
 ## Output format
 
+Downloads use `YouTube-<title>-YYYY-MM-DD-HH-MM-SS.md` with the export time in UTC. Spaces and invalid filename characters become hyphens.
+
 Each export includes key metadata, then transcript text. The video title in the filename is limited to 100 Unicode code points and 180 UTF-8 bytes to leave space for the timestamp and download suffix.
 
 ```text
@@ -86,6 +89,7 @@ Transcript text
 The manifest requests only these permissions.
 
 - `scripting`, to inject content script during extraction
+- `clipboardWrite`, to copy a transcript after a menu or shortcut command. The extension does not read the clipboard.
 - `contextMenus`, to power extension-icon and YouTube-page right click menu actions
 
 Host permissions are limited to the YouTube hosts `youtube.com`, `www.youtube.com`, `m.youtube.com`, and `youtu.be`.
@@ -97,10 +101,10 @@ No storage permission is used.
 - A video must have a transcript that YouTube makes available.
 - If a network request times out and no fallback succeeds, the error asks you to check your connection and retry.
 - The visible transcript panel is tried first. Caption-track fallback ranks tracks matching the page language and prefers manual tracks over auto-generated ones, trying up to 3 candidates before falling back further (stopping immediately on HTTP 429 or network timeout).
-- English UI labels are used to find the transcript open control.
+- After HTTP 429 on a caption track, the extension skips further TimedText requests. It can still use the transcript API or visible text.
+- The extension finds the transcript button by its position in the description section on non-English pages. It also checks English button labels. Some layouts lack both.
 - Embed pages can have no transcript UI.
 - Chrome can stop a batch that runs longer than 5 minutes.
-- If batch export switches tabs, it restores the previously active tab.
 - If an export opens the transcript panel, it then clicks that panel's own Close (or legacy Close transcript) control, falling back structurally to the panel's `#visibility-button button` control on non-English pages. A panel that was already open stays open.
 - YouTube page changes can temporarily break one or more extraction paths.
 

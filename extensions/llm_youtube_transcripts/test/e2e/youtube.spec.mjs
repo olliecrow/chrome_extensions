@@ -116,22 +116,79 @@ test('long Unicode CJK title exports cleanly within cross-platform filename byte
   ext.assertClean();
 });
 
-test('copy-current copies the formatted Markdown transcript to the clipboard', async () => {
-  ext = await launchExtension('llm_youtube_transcripts', {
-    fixtures: { [VIDEO_URL]: { body: WATCH_PAGE, contentType: 'text/html; charset=utf-8' } },
-    clipboard: true,
+for (const api of ['default clipboard handling', 'execCommand']) {
+  test(`copy-current copies the formatted transcript via ${api}`, async () => {
+    ext = await launchExtension('llm_youtube_transcripts', {
+      fixtures: { [VIDEO_URL]: { body: WATCH_PAGE, contentType: 'text/html; charset=utf-8' } },
+    });
+    const page = ext.context.pages()[0];
+    await page.goto(VIDEO_URL);
+    await page.bringToFront();
+
+    if (api === 'execCommand') {
+      // Playwright gives evaluate() a user gesture. Let it expire before native copy.
+      await ext.sw.evaluate(async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => {
+            navigator.clipboard.writeText = async () => {
+              while (navigator.userActivation.isActive) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+              }
+              throw new Error('Async clipboard unavailable');
+            };
+            document.addEventListener('copy', () => {
+              document.documentElement.dataset.copyGesture = String(navigator.userActivation.isActive);
+            });
+          },
+        });
+      });
+    }
+    await ext.sw.evaluate(() => handleCommand('copy-current'));
+    if (api === 'execCommand') {
+      expect(await page.locator('html').getAttribute('data-copy-gesture')).toBe('false');
+    }
+
+    await ext.context.grantPermissions(['clipboard-read']);
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    expect(copied).toContain('Fixture Video');
+    expect(copied).toContain(VIDEO_URL);
+    expect(copied).toContain('Fixture sentence 1.');
+    expect(copied).toContain('Fixture sentence 9.');
+    ext.assertClean();
   });
-  const page = ext.context.pages()[0];
-  await page.goto(VIDEO_URL);
-  await page.bringToFront();
+}
 
-  await page.evaluate(() => navigator.clipboard.writeText(''));
-  await ext.sw.evaluate(() => handleCommand('copy-current'));
-
-  const copied = await page.evaluate(() => navigator.clipboard.readText());
-  expect(copied).toContain('Fixture Video');
-  expect(copied).toContain(VIDEO_URL);
-  expect(copied).toContain('Fixture sentence 1.');
-  expect(copied).toContain('Fixture sentence 9.');
-  ext.assertClean();
-});
+for (const host of ['m.youtube.com', 'youtube.com']) {
+  test(`transcript requests stay on ${host} and fall back to TimedText`, async () => {
+    const origin = `https://${host}`;
+    const video = `${origin}/watch?v=${VIDEO_ID}`;
+    const innertube = `${origin}/youtubei/v1/get_transcript?key=fixture`;
+    const timedText = `${origin}/api/timedtext?lang=en&v=${VIDEO_ID}`;
+    const body = `<html lang="en"><title>(9+) C++ &lt;vector&gt; vs &lt;list&gt; - YouTube</title>
+      <script>
+        window.config = {"INNERTUBE_API_KEY":"fixture","INNERTUBE_CONTEXT":{"client":{"hl":"en"}}};
+        var ytInitialData = {"getTranscriptEndpoint":{"params":"fixture"}};
+      </script></html>`;
+    ext = await launchExtension('llm_youtube_transcripts', {
+      fixtures: {
+        [video]: { body, contentType: 'text/html' },
+        [innertube]: { body: '{}', contentType: 'application/json' },
+        [timedText]: { body: '<transcript><text>Same-origin cue</text></transcript>', contentType: 'text/xml' },
+      },
+    });
+    const requests = [];
+    const page = ext.context.pages()[0];
+    page.on('request', request => requests.push(request.url()));
+    await page.goto(video);
+    await ext.sw.evaluate(() => handleCommand('export-current'));
+    const download = await ext.waitForDownload();
+    expect(requests).toContain(innertube);
+    expect(requests).toContain(timedText);
+    expect(download.filename).toMatch(/^YouTube-C\+\+-vector-vs-list-/);
+    expect(download.content).toContain('C++ <vector> vs <list>');
+    expect(download.content).toContain('Same-origin cue');
+    ext.assertClean();
+  });
+}

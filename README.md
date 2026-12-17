@@ -7,7 +7,7 @@ A collection of local-first Manifest V3 Chrome extensions for capturing web cont
 | Extension | Directory | Description | Key Permissions |
 | --- | --- | --- | --- |
 | Webpage to Markdown Scraper | `extensions/llm_scraper` | Captures the current page or a same-site crawl into a single structured Markdown file. | `activeTab`, `downloads`, `offscreen`, `scripting`, optional `http(s)://*/*` (requested per site) |
-| YouTube Transcript Copier | `extensions/llm_youtube_transcripts` | Exports transcripts from one or all open YouTube tabs as Markdown or copies to the clipboard. | `scripting`, `contextMenus`, YouTube host permissions only |
+| YouTube Transcript Copier | `extensions/llm_youtube_transcripts` | Exports transcripts from one or all open YouTube tabs as Markdown or copies to the clipboard. | `scripting`, `contextMenus`, `clipboardWrite`, YouTube host permissions only |
 | Full Page Screenshot to Clipboard | `extensions/full_page_screenshot` | Copies or downloads a PNG of the full page or the visible area, with popup and download fallbacks. | `debugger`, `activeTab`, `scripting`, `contextMenus`, `storage`, `downloads`; no host permissions |
 
 ## Install One, a Few, or All Extensions

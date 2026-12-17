@@ -144,6 +144,7 @@ test('rejects missing or malformed video ids', () => {
 
 test('keeps filenames usable on common file systems', () => {
   assert.equal(transcriptParser.sanitizeFilename(' A bad:/title?* '), 'A-bad-title');
+  assert.equal(transcriptParser.sanitizeFilename('C++ <vector> vs <list>'), 'C++-vector-vs-list');
   assert.equal(transcriptParser.sanitizeFilename('CON'), 'CON_');
   assert.equal(transcriptParser.sanitizeFilename(''), 'youtube-transcript');
   assert.equal(transcriptParser.sanitizeFilename('---leading-and-trailing---'), 'leading-and-trailing');
@@ -759,7 +760,8 @@ function closeControlsPage() {
       if (selector === 'ytd-video-description-transcript-section-renderer button') return showTranscript;
       return null;
     },
-    querySelectorAll: selector => selector.includes('button') ? [pageClose, ...legacy.buttons, ...modern.buttons] : []
+    querySelectorAll: selector => selector.includes('button') ? [pageClose, ...legacy.buttons, ...modern.buttons]
+      : [page.querySelector(selector)].filter(Boolean)
   };
   return { page, modern, legacy, showTranscript, pageClose };
 }
@@ -801,7 +803,7 @@ test('leaves an already open transcript panel open', async () => {
   await withPage({
     immediateTimers: true,
     querySelector: selector => selector.includes('engagement-panel') || selector.includes('transcript-segment') ? panel : null,
-    querySelectorAll: () => [close]
+    querySelectorAll: selector => selector.includes('button') ? [close] : [panel]
   }, async () => {
     const result = await context.window.__testHooks.extractFromDOM();
     assert.equal(result.transcript, 'Already open.');
@@ -932,6 +934,7 @@ test('ignores hidden panels with mounted rows and opens transcript cleanly inste
     },
     querySelectorAll: selector => {
       if (selector.includes('PAmodern_transcript_view')) return [hiddenThenExpanded];
+      if (opened && selector.includes('transcript-segment')) return rows;
       return [];
     }
   }, async () => {
@@ -997,15 +1000,14 @@ test('accepts untargeted non-hidden panel without visibility attribute', async (
   };
 
   await withPage({
-    querySelector: selector => selector.includes(':has(transcript-segment-view-model)') ? untargetedPanel : null,
-    querySelectorAll: () => []
+    querySelector: selector => selector.includes(':has(transcript-segment-view-model)') ? untargetedPanel : null
   }, async () => {
     const result = await context.window.__testHooks.extractFromDOM();
     assert.equal(result.transcript, 'Untargeted cue 1\nUntargeted cue 2');
   });
 });
 
-test('waitForElement observes #panels root, coalesces mutations behind 50ms timer, and guards missing body', async () => {
+test('waitForElement observes #panels root, checks the first mutation and coalesces subsequent mutations, and guards missing body', async () => {
   const panelsRoot = { id: 'panels' };
   const observed = [];
   let triggerMutations = null;
@@ -1037,7 +1039,6 @@ test('waitForElement observes #panels root, coalesces mutations behind 50ms time
       }
       return null;
     },
-    querySelectorAll: () => [],
     setTimeout: (fn, delay) => {
       const id = scheduled.length + 1;
       scheduled.push({ id, fn, delay, active: true });
@@ -1060,7 +1061,7 @@ test('waitForElement observes #panels root, coalesces mutations behind 50ms time
     triggerMutations();
     const coalesceTimers = scheduled.filter(t => t.delay === 50);
     assert.equal(coalesceTimers.length, 1);
-    assert.equal(queryCount, 1, 'initial check only before 50ms coalesce fires');
+    assert.equal(queryCount, 2, 'initial check and first mutation');
 
     matchAvailable = true;
     coalesceTimers[0].fn();
@@ -1098,7 +1099,6 @@ test('extractFromDOM exits immediately on non-scrollable or immovable scroll con
 
   await withPage({
     querySelector: selector => selector.includes('PAmodern_transcript_view') ? nonScrollable : null,
-    querySelectorAll: () => [],
     setTimeout: fn => { timerCalls++; fn(); return 0; }
   }, async () => {
     const res = await context.window.__testHooks.extractFromDOM();
@@ -1120,11 +1120,11 @@ test('extractFromDOM exits immediately on non-scrollable or immovable scroll con
 
   await withPage({
     querySelector: selector => selector.includes('PAmodern_transcript_view') ? stuckScroller : null,
-    querySelectorAll: () => [],
     setTimeout: fn => { timerCalls++; fn(); return 0; }
   }, async () => {
     const res = await context.window.__testHooks.extractFromDOM();
     assert.equal(res.transcript, 'Only cue');
+    assert.equal(res.truncated, true);
     assert.equal(timerCalls, 0, 'stuck scrollTop should exit immediately');
   });
 });
@@ -1165,8 +1165,7 @@ test('overlapping scroll collects >20 steps, preserves duplicate same-second phr
 
   await withPage({
     immediateTimers: true,
-    querySelector: selector => selector.includes('PAmodern_transcript_view') ? virtualPanel : null,
-    querySelectorAll: () => []
+    querySelector: selector => selector.includes('PAmodern_transcript_view') ? virtualPanel : null
   }, async warnings => {
     const res = await context.window.__testHooks.extractFromDOM();
     const lines = res.transcript.split('\n');
@@ -1205,8 +1204,7 @@ test('overlapping scroll collects >20 steps, preserves duplicate same-second phr
 
   await withPage({
     immediateTimers: true,
-    querySelector: selector => selector.includes('PAmodern_transcript_view') ? hugePanel : null,
-    querySelectorAll: () => []
+    querySelector: selector => selector.includes('PAmodern_transcript_view') ? hugePanel : null
   }, async warnings => {
     const res = await context.window.__testHooks.extractFromDOM();
     assert.equal(res.truncated, true);
@@ -1271,8 +1269,7 @@ test('extractFromDOM collapses description expander when it expanded description
         return panelOpen ? rows[0] : null;
       }
       return null;
-    },
-    querySelectorAll: () => []
+    }
   }, async () => {
     const res = await context.window.__testHooks.extractFromDOM();
     assert.equal(res.transcript, 'Expanded description cue');
@@ -1284,7 +1281,7 @@ test('extractFromDOM collapses description expander when it expanded description
 
 test('extractMetadata strips leading notification count from document.title fallback', async () => {
   await withPage({
-    title: '(3) Sample Video Title - YouTube',
+    title: '(9+) Sample Video Title - YouTube',
     querySelector: () => null,
     querySelectorAll: () => []
   }, async () => {
@@ -1400,10 +1397,30 @@ test('extractFromCaptionTracks tries up to 3 ranked tracks and stops immediately
   }, async () => {
     await assert.rejects(
       context.window.__testHooks.extractFromCaptionTracks(),
-      /Caption fetch failed: 429/
+      /rate limit.*429/
     );
     assert.equal(rateLimitCalls.length, 1);
   });
+
+  for (const visible of [false, true]) {
+    let requests = 0;
+    let bodyReads = 0;
+    await withPage({
+      documentElement: { lang: 'en' },
+      innerText: visible ? 'Transcript\nSearch transcript\nVisible cue.\nAll' : '',
+      querySelectorAll: selector => selector === 'script' ? [playerScript] : [],
+      fetch: async () => {
+        requests++;
+        return { ok: false, status: 429, text: async () => { bodyReads++; } };
+      }
+    }, async () => {
+      const result = context.window.__testHooks.extractTranscript('kxpbdFMgPJ4');
+      if (visible) assert.equal(await result, 'Visible cue.');
+      else await assert.rejects(result, { code: 'RATE_LIMITED' });
+      assert.equal(requests, 1, 'do not repeat a rate-limited TimedText request');
+      assert.equal(bodyReads, 0);
+    });
+  }
 
   // 4. Stops immediately on NETWORK_TIMEOUT without trying remaining tracks.
   const timeoutCalls = [];
@@ -1663,8 +1680,7 @@ test('handleContentMessage validates payload and sender.id and echoes requestId 
     // Valid sender starts extraction; concurrent START_EXTRACTION echoes requestId with ALREADY_RUNNING.
     await withPage({
       title: 'Busy Test - YouTube',
-      querySelector: selector => selector.includes('engagement-panel') || selector.includes('transcript-segment') ? panel : null,
-      querySelectorAll: () => []
+      querySelector: selector => selector.includes('engagement-panel') || selector.includes('transcript-segment') ? panel : null
     }, async () => {
       context.window.__testHooks.handleContentMessage(
         { type: 'START_EXTRACTION', mode: 'clipboard', requestId: 10 },
@@ -1727,8 +1743,7 @@ test('performExtraction echoes requestId and awaits sendRuntimeMessage ack befor
     // 1. Success path: send -> ack -> port:disconnect, echoing requestId.
     await withPage({
       title: 'Ack Test Video - YouTube',
-      querySelector: selector => selector.includes('engagement-panel') || selector.includes('transcript-segment') ? panel : null,
-      querySelectorAll: () => []
+      querySelector: selector => selector.includes('engagement-panel') || selector.includes('transcript-segment') ? panel : null
     }, async () => {
       await context.window.__testHooks.performExtraction('clipboard', null, 42);
     });
@@ -1750,6 +1765,18 @@ test('performExtraction echoes requestId and awaits sendRuntimeMessage ack befor
     });
     assert.deepEqual(events, ['send:EXTRACTION_ERROR', 'ack:EXTRACTION_ERROR', 'port:disconnect']);
     assert.equal(sent[0].requestId, 43);
+    assert.equal(sent[0].error.noCaptions, undefined, 'missing player data permits a retry');
+    for (const transcriptParams of [null, 'fixture']) {
+      const snapshot = { videoId: 'kxpbdFMgPJ4', title: 'Test', captionTracks: [], transcriptParams };
+      await withPage({
+        documentElement: { lang: 'en' },
+        fetch: async () => ({ ok: false, status: 404 })
+      }, async () => {
+        await context.window.__testHooks.performExtraction('clipboard', snapshot, 44);
+      });
+      assert.equal(sent.at(-1).error.code, 'NO_TRANSCRIPT');
+      assert.equal(Boolean(sent.at(-1).error.noCaptions), !transcriptParams);
+    }
   } finally {
     context.chrome.runtime.connect = savedConnect;
     context.chrome.runtime.sendMessage = savedSendMessage;
@@ -1781,6 +1808,12 @@ test('performExtraction aborts with VIDEO_CHANGED without writing file on mid-ex
   console.error = () => {};
 
   try {
+    // The page changed between injection and receipt of START_EXTRACTION.
+    await context.window.__testHooks.performExtraction('markdown', null, 76, 'dQw4w9WgXcQ');
+    assert.equal(sent[0].error.code, 'VIDEO_CHANGED');
+    assert.equal(sent[0].requestId, 76);
+    sent.length = 0;
+
     // 1. SPA navigation happens while extractFromDOM reads rows -> aborts with VIDEO_CHANGED and skips data fallbacks/download.
     const rows = [transcriptSegment('Video A line.')];
     const navigatingPanel = {
@@ -1799,7 +1832,6 @@ test('performExtraction aborts with VIDEO_CHANGED without writing file on mid-ex
     await withPage({
       title: 'Video A - YouTube',
       querySelector: selector => selector.includes('PAmodern_transcript_view') ? navigatingPanel : null,
-      querySelectorAll: () => [],
       fetch: async () => {
         fetchCalls++;
         return { ok: true, status: 200, text: async () => '' };
@@ -1904,8 +1936,8 @@ test('extractTranscript prefers complete caption fallback over truncated DOM and
   await withPage({
     immediateTimers: true,
     documentElement: { lang: 'en' },
-    querySelector: selector => selector.includes('PAmodern_transcript_view') ? makeTruncatedPanel() : null,
-    querySelectorAll: selector => selector === 'script' ? [playerScript] : [],
+    querySelectorAll: selector => selector === 'script' ? [playerScript]
+      : selector.includes('PAmodern_transcript_view') ? [makeTruncatedPanel()] : [],
     fetch: async () => ({
       ok: true,
       status: 200,
@@ -1921,8 +1953,8 @@ test('extractTranscript prefers complete caption fallback over truncated DOM and
     immediateTimers: true,
     documentElement: { lang: 'en' },
     innerText: 'Transcript\nSearch transcript\nTiny visible snippet.\nAll',
-    querySelector: selector => selector.includes('PAmodern_transcript_view') ? makeTruncatedPanel() : null,
-    querySelectorAll: selector => selector === 'script' ? [playerScript] : [],
+    querySelectorAll: selector => selector === 'script' ? [playerScript]
+      : selector.includes('PAmodern_transcript_view') ? [makeTruncatedPanel()] : [],
     fetch: async () => ({ ok: false, status: 404, text: async () => '' })
   }, async () => {
     const transcript = await context.window.__testHooks.extractTranscript('kxpbdFMgPJ4');
@@ -1936,8 +1968,8 @@ test('extractTranscript prefers complete caption fallback over truncated DOM and
   await withPage({
     immediateTimers: true,
     documentElement: { lang: 'en' },
-    querySelector: selector => selector.includes('PAmodern_transcript_view') ? makeTruncatedPanel() : null,
-    querySelectorAll: selector => selector === 'script' ? [playerScript] : [],
+    querySelectorAll: selector => selector === 'script' ? [playerScript]
+      : selector.includes('PAmodern_transcript_view') ? [makeTruncatedPanel()] : [],
     fetch: async () => {
       const error = new Error('aborted');
       error.name = 'AbortError';
@@ -2009,4 +2041,25 @@ test('extractFromDOM closes opened panel when waitForElement times out', async (
   assert.equal(showBtn.clicks, 1);
   assert.equal(closeBtn.clicks, 1, 'panel opened before waitForElement timeout must be closed in finally');
   assert.equal(panel.visibility, 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN');
+});
+
+test('fully rendered rows avoid scroll steps, but stalled virtual rows mark the transcript incomplete', async () => {
+  for (const complete of [true, false]) {
+    const row = transcriptSegment('Mounted cue');
+    row.getBoundingClientRect = () => ({ bottom: complete ? 1020 : 80 });
+    const panel = transcriptPanel([row]);
+    panel.scrollHeight = 1000;
+    panel.getBoundingClientRect = () => ({ top: 20 });
+    let waits = 0;
+    await withPage({
+      querySelectorAll: selector => selector.includes('PAmodern_transcript_view') ? [panel] : [],
+      querySelector: () => assert.fail('redundant querySelector'),
+      setTimeout: callback => { waits++; callback(); return 0; }
+    }, async () => {
+      const result = await context.window.__testHooks.extractFromDOM();
+      assert.equal(result.truncated, !complete);
+      assert.equal(waits, complete ? 0 : 2);
+      assert.equal(panel.scrollTop, 0);
+    });
+  }
 });
