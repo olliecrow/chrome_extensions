@@ -25,6 +25,7 @@ test('declares MV3, the name, and Chrome 140 or newer', () => {
 test('requests exactly the needed permissions and no host access', () => {
   assert.deepEqual([...manifest.permissions].sort(), [
     'activeTab',
+    'alarms',
     'contextMenus',
     'debugger',
     'downloads',

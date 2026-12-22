@@ -781,7 +781,7 @@ test('registerContextMenus registers action and host-restricted YouTube page men
 
 test('page context menu items and keyboard commands route to markdown, clipboard, and batch export', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions.slice().sort(), ['clipboardWrite', 'contextMenus', 'downloads', 'scripting']);
+  assert.deepEqual(manifest.permissions.slice().sort(), ['alarms', 'clipboardWrite', 'contextMenus', 'downloads', 'scripting']);
   assert.deepEqual(Object.keys(manifest.commands).sort(), ['copy-current', 'export-all', 'export-current']);
   for (const cmd of Object.values(manifest.commands)) {
     assert.equal(Object.prototype.hasOwnProperty.call(cmd, 'suggested_key'), false, 'commands must not force suggested_key');

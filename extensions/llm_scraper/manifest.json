@@ -6,6 +6,7 @@
   "description": "Scrapes webpage content into a Markdown file for data analysis",
   "permissions": [
     "activeTab",
+    "alarms",
     "downloads",
     "offscreen",
     "scripting"

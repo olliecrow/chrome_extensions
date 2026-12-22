@@ -31,3 +31,4 @@ cookies*.json
 Local State
 Default/
 plan/
+.reload-token

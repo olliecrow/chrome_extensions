@@ -17,6 +17,7 @@ const EXCLUDED_FILES = new Set([
   'package-lock.json',
   '.DS_Store',
   '.gitignore',
+  '.reload-token',
 ]);
 
 function isExcludedFile(name, relDir) {

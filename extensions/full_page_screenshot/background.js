@@ -1,4 +1,5 @@
 import { planCapture } from './lib/capture-plan.js';
+import { installDevReload } from './lib/dev-reload.js';
 import { screenshotFilename } from './lib/filename.js';
 import { restrictedReason } from './lib/restricted-url.js';
 import { loadSettings } from './lib/settings.js';
@@ -744,6 +745,8 @@ chrome.runtime.onInstalled.addListener(() => {
     }
   });
 });
+
+installDevReload({ isBusy: () => busyTabs.size > 0 || pendingCopy !== null });
 
 // Lets the E2E tests start a job without a real click (see test/e2e/).
 globalThis.fullPageScreenshot = { run };

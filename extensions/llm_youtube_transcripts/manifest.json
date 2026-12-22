@@ -9,7 +9,8 @@
     "scripting",
     "contextMenus",
     "clipboardWrite",
-    "downloads"
+    "downloads",
+    "alarms"
   ],
 
   "content_security_policy": {

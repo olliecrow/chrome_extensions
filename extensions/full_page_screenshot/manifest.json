@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "description": "Copy or download a screenshot of the whole page, or just the visible area, as a PNG.",
 
-  "permissions": ["debugger", "activeTab", "scripting", "contextMenus", "storage", "downloads"],
+  "permissions": ["debugger", "activeTab", "scripting", "contextMenus", "storage", "downloads", "alarms"],
 
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self';"

@@ -1,6 +1,9 @@
 if (typeof globalThis.YTTranscriptUrl === 'undefined' && typeof importScripts === 'function') {
   importScripts('lib/youtube-url.js');
 }
+if (typeof globalThis.YTDevReload === 'undefined' && typeof importScripts === 'function') {
+  importScripts('lib/dev-reload.js');
+}
 
 // Track active operations per tab to prevent conflicts
 const activeOperations = new Map();
@@ -78,6 +81,10 @@ chrome.runtime?.onInstalled?.addListener(() => {
 
 chrome.runtime?.onStartup?.addListener(() => {
   registerContextMenus();
+});
+
+globalThis.YTDevReload?.installDevReload?.({
+  isBusy: () => activeOperations.size > 0 || batchExportInProgress,
 });
 
 // Handle direct click on extension icon - export all YouTube tabs
