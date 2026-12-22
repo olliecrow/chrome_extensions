@@ -219,25 +219,17 @@
         videoId
       });
 
-      let result;
-      if (extractionMode === 'clipboard') {
-        result = await copyToClipboard(output);
-      } else {
-        result = await downloadAsMarkdown(output, metadata.title || 'transcript');
-      }
-
-      if (!result.success) {
-        throw new ExtensionError(result.error || 'Output failed', 'OUTPUT_FAILED');
-      }
-
-      const successMessage = extractionMode === 'clipboard'
-        ? 'Transcript copied to clipboard'
-        : 'Transcript downloaded as Markdown';
-      announceToScreenReader(successMessage, 'assertive');
-
       const successData = { mode: extractionMode, videoId };
-      if (result.filename) {
-        successData.filename = result.filename;
+      if (extractionMode === 'clipboard') {
+        const result = await copyToClipboard(output);
+        if (!result.success) {
+          throw new ExtensionError(result.error || 'Output failed', 'OUTPUT_FAILED');
+        }
+        announceToScreenReader('Transcript copied to clipboard', 'assertive');
+      } else {
+        successData.filename = buildMarkdownFilename(metadata.title || 'transcript');
+        successData.markdown = output;
+        announceToScreenReader('Transcript ready; starting Markdown download', 'assertive');
       }
 
       const successPayload = {
@@ -1216,52 +1208,10 @@
     }
   }
 
-  function downloadAsMarkdown(text, title) {
-    let url = null;
-    let anchor = null;
-    let revokeScheduled = false;
-
-    try {
-      // Create human-readable timestamp for filename
-      const now = new Date();
-      const timestamp = now.toISOString().slice(0, 19).replace(/[T:]/g, '-');
-      const filename = `YouTube-${sanitizeFilename(title)}-${timestamp}.md`;
-      const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
-      url = URL.createObjectURL(blob);
-
-      anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = filename;
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-
-      anchor.remove();
-      anchor = null;
-
-      setTimeout(() => {
-        URL.revokeObjectURL(url);
-      }, 15000);
-      revokeScheduled = true;
-
-      return { success: true, filename };
-    } catch (error) {
-      if (anchor) {
-        try {
-          anchor.remove();
-        } catch {
-          // Ignore cleanup errors.
-        }
-      }
-      if (url && !revokeScheduled) {
-        try {
-          URL.revokeObjectURL(url);
-        } catch {
-          // Ignore cleanup errors.
-        }
-      }
-      console.error('Download failed:', error);
-      return { success: false, error: error?.message || 'Download failed' };
-    }
+  function buildMarkdownFilename(title) {
+    // Create human-readable timestamp for filename
+    const now = new Date();
+    const timestamp = now.toISOString().slice(0, 19).replace(/[T:]/g, '-');
+    return `YouTube-${sanitizeFilename(title)}-${timestamp}.md`;
   }
 })();

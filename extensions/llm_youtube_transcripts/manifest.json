@@ -8,7 +8,8 @@
   "permissions": [
     "scripting",
     "contextMenus",
-    "clipboardWrite"
+    "clipboardWrite",
+    "downloads"
   ],
 
   "content_security_policy": {

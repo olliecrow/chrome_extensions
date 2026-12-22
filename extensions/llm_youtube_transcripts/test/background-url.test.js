@@ -25,7 +25,25 @@ function tabsRemovedListener(id) {
   context.chrome.tabs.onRemoved.dispatch(id);
 }
 
+let nextDownloadId = 0;
+function defaultDownload() {
+  return Promise.resolve(++nextDownloadId);
+}
+function defaultDownloadSearch({ id }) {
+  return Promise.resolve([{ id, state: 'complete' }]);
+}
+function sampleMarkdownData(overrides = {}) {
+  return {
+    mode: 'markdown',
+    videoId: 'kxpbdFMgPJ4',
+    filename: 'YouTube-Sample-2026-01-01-00-00-00.md',
+    markdown: 'Sample Title\nhttps://www.youtube.com/watch?v=kxpbdFMgPJ4\n\nTranscript line',
+    ...overrides
+  };
+}
+
 const context = {
+  btoa,
   chrome: {
     action: {
       onClicked: { addListener() {} },
@@ -50,6 +68,11 @@ const context = {
       removeAll(callback) {
         callback();
       }
+    },
+    downloads: {
+      download: defaultDownload,
+      onChanged: tabEvent(),
+      search: defaultDownloadSearch
     },
     runtime: {
       id: "test-extension",
@@ -87,6 +110,7 @@ const context = {
     timer.unref();
     return timer;
   },
+  TextEncoder,
   URL
 };
 
@@ -238,7 +262,7 @@ test('passes a main-world player snapshot to extraction', async () => {
  context.chrome.tabs.sendMessage = async (tabId, message) => {
    assert.equal(message.snapshot, snapshot);
    assert.equal(typeof message.requestId, 'number');
-   runtimeMessageListener({type: 'EXTRACTION_SUCCESS', requestId: message.requestId}, {id: 'test-extension', frameId: 0, tab});
+   runtimeMessageListener({type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData()}, {id: 'test-extension', frameId: 0, tab});
  };
  assert.equal(await context.executeTranscriptAction(tab), true);
  assert.deepEqual(injectedFiles, [['lib/youtube-url.js', 'lib/transcript-parser.js', 'content.js']]);
@@ -251,7 +275,7 @@ test('batch preserves focus for loaded tabs and activates discarded tabs', async
  context.chrome.tabs.query = async query => query.active ? [original] : [tab, original];
  context.chrome.tabs.get = async () => tab;
  context.chrome.tabs.update = async id => activations.push(id);
- context.chrome.tabs.sendMessage = async (tabId, message) => runtimeMessageListener({type: 'EXTRACTION_SUCCESS', requestId: message.requestId}, {id: 'test-extension', frameId: 0, tab});
+ context.chrome.tabs.sendMessage = async (tabId, message) => runtimeMessageListener({type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData()}, {id: 'test-extension', frameId: 0, tab});
  context.chrome.scripting.executeScript = async () => [];
  await context.exportAllYouTubeTabs();
  assert.deepEqual(activations, []);
@@ -269,7 +293,7 @@ test('batch retries a loaded tab once with activation', async () => {
  context.chrome.tabs.update = async id => activations.push(id);
  context.chrome.tabs.sendMessage = async (tabId, message) => {
   if (++attempts === 1) throw new Error('Background tab unavailable');
-  runtimeMessageListener({type: 'EXTRACTION_SUCCESS', requestId: message.requestId}, {id: 'test-extension', frameId: 0, tab});
+  runtimeMessageListener({type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData()}, {id: 'test-extension', frameId: 0, tab});
  };
  await context.exportAllYouTubeTabs();
  assert.equal(attempts, 2);
@@ -407,7 +431,7 @@ test('readPlayerSnapshot handles executeScript rejection/timeout non-fatally and
   context.chrome.tabs.sendMessage = async (tabId, message) => {
     receivedSnapshot = message.snapshot;
     runtimeMessageListener(
-      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: { filename: 'test.md' } },
+      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData({ filename: 'test.md' }) },
       { id: 'test-extension', frameId: 0, tab: videoTab }
     );
   };
@@ -437,7 +461,7 @@ test('readPlayerSnapshot handles executeScript rejection/timeout non-fatally and
     context.chrome.tabs.sendMessage = async (tabId, message) => {
       assert.equal(message.snapshot, null);
       runtimeMessageListener(
-        { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+        { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
         { id: 'test-extension', frameId: 0, tab: videoTab }
       );
     };
@@ -494,7 +518,7 @@ test('requestId correlation ignores stale messages, acks completion, and prevent
     const navigatedTab = { id: 821, url: 'https://example.com/after-download' };
     let ack = null;
     runtimeMessageListener(
-      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: { filename: 'done.md' } },
+      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData({ filename: 'done.md' }) },
       { id: 'test-extension', frameId: 0, tab: navigatedTab },
       res => { ack = res; }
     );
@@ -670,7 +694,7 @@ test('batch export displays busy badge on concurrent trigger, live progress, ski
       return;
     }
     runtimeMessageListener(
-      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
       { id: 'test-extension', frameId: 0, tab }
     );
   };
@@ -687,7 +711,7 @@ test('batch export displays busy badge on concurrent trigger, live progress, ski
   context.chrome.tabs.sendMessage = async (tabId, message) => {
     const tab = tenTabs.find(t => t.id === tabId);
     runtimeMessageListener(
-      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
       { id: 'test-extension', frameId: 0, tab }
     );
   };
@@ -757,7 +781,7 @@ test('registerContextMenus registers action and host-restricted YouTube page men
 
 test('page context menu items and keyboard commands route to markdown, clipboard, and batch export', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions.slice().sort(), ['clipboardWrite', 'contextMenus', 'scripting']);
+  assert.deepEqual(manifest.permissions.slice().sort(), ['clipboardWrite', 'contextMenus', 'downloads', 'scripting']);
   assert.deepEqual(Object.keys(manifest.commands).sort(), ['copy-current', 'export-all', 'export-current']);
   for (const cmd of Object.values(manifest.commands)) {
     assert.equal(Object.prototype.hasOwnProperty.call(cmd, 'suggested_key'), false, 'commands must not force suggested_key');
@@ -775,7 +799,11 @@ test('page context menu items and keyboard commands route to markdown, clipboard
     sentMessages.push({ tabId, mode: message.mode });
     const tab = tabId === 981 ? secondTab : videoTab;
     runtimeMessageListener(
-      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+      {
+        type: 'EXTRACTION_SUCCESS',
+        requestId: message.requestId,
+        data: message.mode === 'clipboard' ? { mode: 'clipboard', videoId: 'kxpbdFMgPJ4' } : sampleMarkdownData()
+      },
       { id: 'test-extension', frameId: 0, tab }
     );
   };
@@ -831,7 +859,7 @@ test('batch export preserves progress tooltip across all loop updates including 
   context.chrome.tabs.sendMessage = async (tabId, message) => {
     const tab = allTabs.find(t => t.id === tabId);
     runtimeMessageListener(
-      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+      { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
       { id: 'test-extension', frameId: 0, tab }
     );
   };
@@ -911,7 +939,9 @@ test('batch runs three loaded tabs at once before sequential activation and rest
     events.push('done ' + id);
     runtimeMessageListener({
       type: retry ? 'EXTRACTION_ERROR' : 'EXTRACTION_SUCCESS',
-      requestId: message.requestId, error: { code: 'NO_TRANSCRIPT' }
+      requestId: message.requestId,
+      data: retry ? undefined : sampleMarkdownData(),
+      error: { code: 'NO_TRANSCRIPT' }
     }, { id: 'test-extension', frameId: 0, tab: tabs[id] });
   };
   await context.exportAllYouTubeTabs();
@@ -989,7 +1019,7 @@ test('embed injection and snapshot overlap and stop after one snapshot without c
     return [{ result: { videoId: 'abcdefghijk', captionTracks: [] } }];
   };
   context.chrome.tabs.sendMessage = async (id, message) => runtimeMessageListener(
-    { type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+    { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
     { id: 'test-extension', frameId: 0, tab }
   );
   assert.equal(await context.executeTranscriptAction(tab), true);
@@ -1006,7 +1036,7 @@ test('concurrent batch clicks preserve progress and an outer exception replaces 
   context.chrome.action.setBadgeText = ({ text }) => badges.push(text);
   context.chrome.tabs.sendMessage = async (id, message) => {
     await context.exportAllYouTubeTabs();
-    runtimeMessageListener({ type: 'EXTRACTION_SUCCESS', requestId: message.requestId },
+    runtimeMessageListener({ type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
       { id: 'test-extension', frameId: 0, tab });
   };
   const saved = context.buildBatchSummaryTooltip;
@@ -1017,5 +1047,193 @@ test('concurrent batch clicks preserve progress and an outer exception replaces 
     assert.equal(vm.runInContext('badgeTimers.has(17)', context), true);
   } finally {
     context.buildBatchSummaryTooltip = saved;
+  }
+});
+
+test('encodeUtf8Base64 and markdownToDataUrl encode ASCII, UTF-8, and multi-chunk payloads with and without toBase64', () => {
+  const samples = [
+    '',
+    'Hello, world!\nLine 2',
+    '日本語テスト 😀 café — résumé',
+    'A'.repeat(40000) + '漢😀'.repeat(15000)
+  ];
+
+  for (const sample of samples) {
+    const expectedBase64 = Buffer.from(sample, 'utf8').toString('base64');
+    assert.equal(context.encodeUtf8Base64(sample), expectedBase64);
+    assert.equal(
+      context.markdownToDataUrl(sample),
+      `data:text/markdown;charset=utf-8;base64,${expectedBase64}`
+    );
+  }
+
+  // Exercise the chunked btoa fallback explicitly by hiding Uint8Array.prototype.toBase64 in the VM realm.
+  const savedToBase64 = vm.runInContext('Uint8Array.prototype.toBase64', context);
+  vm.runInContext('delete Uint8Array.prototype.toBase64', context);
+  try {
+    for (const sample of samples) {
+      assert.equal(context.encodeUtf8Base64(sample), Buffer.from(sample, 'utf8').toString('base64'));
+    }
+  } finally {
+    if (savedToBase64) {
+      context.__savedToBase64 = savedToBase64;
+      vm.runInContext('Uint8Array.prototype.toBase64 = __savedToBase64; delete globalThis.__savedToBase64;', context);
+    }
+  }
+});
+
+test('runTranscriptAction downloads Markdown via chrome.downloads, waits for onChanged, and skips downloads for clipboard mode', async () => {
+  const tab = { id: 990, status: 'complete', url: 'https://www.youtube.com/watch?v=kxpbdFMgPJ4' };
+  const downloadCalls = [];
+  const badges = [];
+  const savedDownload = context.chrome.downloads.download;
+  const savedSearch = context.chrome.downloads.search;
+  const savedBadge = context.chrome.action.setBadgeText;
+
+  context.chrome.tabs.get = async () => tab;
+  context.chrome.scripting.executeScript = async () => [];
+  context.chrome.action.setBadgeText = details => badges.push(details);
+  context.chrome.action.setBadgeBackgroundColor = () => {};
+  context.chrome.action.setTitle = () => {};
+
+  try {
+    // 1. Markdown mode downloads UTF-8 base64 data URL and waits for onChanged complete.
+    context.chrome.downloads.download = async options => {
+      downloadCalls.push(options);
+      setTimeout(() => {
+        context.chrome.downloads.onChanged.dispatch({ id: 4001, state: { current: 'complete' } });
+      }, 5);
+      return 4001;
+    };
+    context.chrome.downloads.search = async () => [{ id: 4001, state: 'in_progress' }];
+    context.chrome.tabs.sendMessage = async (tabId, message) => {
+      runtimeMessageListener(
+        {
+          type: 'EXTRACTION_SUCCESS',
+          requestId: message.requestId,
+          data: {
+            mode: 'markdown',
+            videoId: 'kxpbdFMgPJ4',
+            filename: 'YouTube-Test-日本語-2026-01-01-00-00-00.md',
+            markdown: 'Test 日本語\nhttps://www.youtube.com/watch?v=kxpbdFMgPJ4\n\nCue 😀'
+          }
+        },
+        { id: 'test-extension', frameId: 0, tab }
+      );
+    };
+
+    const result = await context.runTranscriptAction(tab, 'markdown');
+    assert.equal(result.ok, true);
+    assert.equal(result.filename, 'YouTube-Test-日本語-2026-01-01-00-00-00.md');
+    assert.equal(downloadCalls.length, 1);
+    assert.equal(downloadCalls[0].filename, 'YouTube-Test-日本語-2026-01-01-00-00-00.md');
+    assert.equal(downloadCalls[0].saveAs, false);
+    assert.equal(downloadCalls[0].conflictAction, 'uniquify');
+    assert.ok(downloadCalls[0].url.startsWith('data:text/markdown;charset=utf-8;base64,'));
+    const decoded = Buffer.from(downloadCalls[0].url.split(',')[1], 'base64').toString('utf8');
+    assert.equal(decoded, 'Test 日本語\nhttps://www.youtube.com/watch?v=kxpbdFMgPJ4\n\nCue 😀');
+    assert.equal(context.chrome.downloads.onChanged.listeners.size, 0, 'onChanged listener must be removed');
+    assert.equal(badges.at(-1).text, '✓');
+
+    // 2. Clipboard mode must not invoke chrome.downloads.download.
+    downloadCalls.length = 0;
+    context.chrome.tabs.sendMessage = async (tabId, message) => {
+      runtimeMessageListener(
+        { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: { mode: 'clipboard', videoId: 'kxpbdFMgPJ4' } },
+        { id: 'test-extension', frameId: 0, tab }
+      );
+    };
+    const clipResult = await context.runTranscriptAction(tab, 'clipboard');
+    assert.equal(clipResult.ok, true);
+    assert.equal(downloadCalls.length, 0);
+  } finally {
+    context.chrome.downloads.download = savedDownload;
+    context.chrome.downloads.search = savedSearch;
+    context.chrome.action.setBadgeText = savedBadge;
+  }
+});
+
+test('download failures (reject, interrupt, invalid payload) report OUTPUT_FAILED and skip batch retry; timeout settles pending', async () => {
+  const tab = { id: 991, active: false, status: 'complete', title: 'Fail Video - YouTube', url: 'https://www.youtube.com/watch?v=kxpbdFMgPJ4' };
+  const original = { id: 992, active: true, status: 'complete', url: 'https://example.com/' };
+  const savedDownload = context.chrome.downloads.download;
+  const savedSearch = context.chrome.downloads.search;
+  const badges = [];
+  const activations = [];
+
+  context.chrome.tabs.query = async query => query.active ? [original] : [tab, original];
+  context.chrome.tabs.get = async () => tab;
+  context.chrome.tabs.update = async id => activations.push(id);
+  context.chrome.scripting.executeScript = async () => [];
+  context.chrome.action.setBadgeText = details => badges.push(details);
+  context.chrome.action.setBadgeBackgroundColor = () => {};
+  context.chrome.action.setTitle = () => {};
+
+  try {
+    // 1. downloads.download rejects -> OUTPUT_FAILED, red badge, no batch activation retry.
+    context.chrome.downloads.download = async () => { throw new Error('Disk full'); };
+    context.chrome.tabs.sendMessage = async (tabId, message) => {
+      runtimeMessageListener(
+        { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: sampleMarkdownData() },
+        { id: 'test-extension', frameId: 0, tab }
+      );
+    };
+    const rejected = await context.runTranscriptAction(tab, 'markdown');
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'OUTPUT_FAILED');
+    assert.match(rejected.error, /Disk full/);
+    assert.equal(badges.at(-1).text, '!');
+
+    await context.exportAllYouTubeTabs();
+    assert.deepEqual(activations, [], 'OUTPUT_FAILED from download rejection must not trigger batch retry');
+
+    // 2. onChanged reports interrupted -> OUTPUT_FAILED with reason and cleans up listener.
+    context.chrome.downloads.download = async () => {
+      setTimeout(() => {
+        context.chrome.downloads.onChanged.dispatch({
+          id: 4002,
+          state: { current: 'interrupted' },
+          error: { current: 'FILE_ACCESS_DENIED' }
+        });
+      }, 5);
+      return 4002;
+    };
+    context.chrome.downloads.search = async () => [{ id: 4002, state: 'in_progress' }];
+    const interrupted = await context.runTranscriptAction(tab, 'markdown');
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.code, 'OUTPUT_FAILED');
+    assert.match(interrupted.error, /FILE_ACCESS_DENIED/);
+    assert.equal(context.chrome.downloads.onChanged.listeners.size, 0);
+
+    // 3. Missing markdown or path-traversal filename fails with OUTPUT_FAILED before calling downloads.download.
+    let downloadInvoked = false;
+    context.chrome.downloads.download = async () => { downloadInvoked = true; return 4003; };
+    for (const badData of [null, { filename: 'ok.md' }, { filename: '../evil.md', markdown: 'x' }]) {
+      context.chrome.tabs.sendMessage = async (tabId, message) => {
+        runtimeMessageListener(
+          { type: 'EXTRACTION_SUCCESS', requestId: message.requestId, data: badData },
+          { id: 'test-extension', frameId: 0, tab }
+        );
+      };
+      const bad = await context.runTranscriptAction(tab, 'markdown');
+      assert.equal(bad.ok, false);
+      assert.equal(bad.code, 'OUTPUT_FAILED');
+    }
+    assert.equal(downloadInvoked, false);
+
+    // 4. waitForDownload timeout resolves 'pending' and removes listener cleanly.
+    const savedSetTimeout = context.setTimeout;
+    context.setTimeout = (cb, delay) => setTimeout(cb, delay);
+    try {
+      context.chrome.downloads.search = async () => [{ id: 4004, state: 'in_progress' }];
+      const state = await context.waitForDownload(4004, 15);
+      assert.equal(state, 'pending');
+      assert.equal(context.chrome.downloads.onChanged.listeners.size, 0);
+    } finally {
+      context.setTimeout = savedSetTimeout;
+    }
+  } finally {
+    context.chrome.downloads.download = savedDownload;
+    context.chrome.downloads.search = savedSearch;
   }
 });

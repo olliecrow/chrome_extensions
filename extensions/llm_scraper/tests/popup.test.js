@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
+import { installBackground } from '../src/background/controller.js';
 import { initPopup } from '../src/popup/popup.js';
 import { createChromeMock } from './chrome-mock.js';
 
@@ -103,6 +104,54 @@ describe('popup controls', () => {
     );
   });
 
+  for (const closes of [true, false]) {
+    test(`a grant starts one crawl when the popup ${closes ? 'closes' : 'stays open'}`, async () => {
+      const { taskManager } = installBackground(chromeApi);
+      const receive = chromeApi.runtime.onMessage.addListener.mock.calls[0].arguments[0];
+      const grant = chromeApi.permissions.onAdded.addListener.mock.calls[0].arguments[0];
+      chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+        receive(message, { id: chromeApi.runtime.id }, callback);
+      });
+      let armed;
+      let finishPermission;
+      chromeApi.permissions.request.mock.mockImplementation((_permissions, callback) => {
+        armed = chromeApi.runtime.sendMessage.mock.calls.at(-1).arguments[0];
+        finishPermission = callback;
+      });
+      const dom = await loadPopup(chromeApi);
+      const { document } = dom.window;
+      document.getElementById('crawlMode').checked = true;
+      document.getElementById('maxDepth').value = '4';
+      document.getElementById('startButton').click();
+      assert.equal(armed.action, 'arm-crawl');
+      assert.equal(armed.tabId, 1);
+      assert.equal(armed.url, 'https://example.com');
+      assert.equal(armed.settings.maxDepth, 4);
+      assert.deepEqual(
+        armed.origins,
+        chromeApi.permissions.request.mock.calls[0].arguments[0].origins
+      );
+      assert.equal(taskManager.getTask(1), null);
+      if (closes) {
+        dom.window.close();
+      }
+      grant({ origins: armed.origins });
+      await flushPopupClick();
+      assert.equal(taskManager.getSummary(1).processed, 1);
+      if (!closes) {
+        // Even a callback delivered after completion must not start a second download.
+        finishPermission(true);
+        assert.equal(document.getElementById('startButton').disabled, false);
+        assert.equal(document.getElementById('processed').textContent, '1');
+      }
+      const starts = chromeApi.runtime.sendMessage.mock.calls.filter(
+        (call) => call.arguments[0].action === 'start'
+      );
+      assert.equal(starts.length, closes ? 0 : 1);
+      assert.equal(chromeApi.downloads.download.mock.callCount(), 1);
+    });
+  }
+
   test('switches to running state and forwards maxDepth when start succeeds', async () => {
     sendMessageResponse(chromeApi, { success: true });
     const dom = await loadPopup(chromeApi);
@@ -190,6 +239,10 @@ describe('popup controls', () => {
       (call) => call.arguments[0]?.action === 'start'
     );
     assert.equal(starts.length, 0);
+    assert.deepEqual(chromeApi.runtime.sendMessage.mock.calls.at(-1).arguments[0], {
+      action: 'cancel-armed-crawl',
+      tabId: 1,
+    });
     assert.equal(document.getElementById('status').textContent, 'Site access was not granted');
     assert.ok(document.getElementById('status').classList.contains('status-warning'));
     assert.equal(document.getElementById('startButton').disabled, false);

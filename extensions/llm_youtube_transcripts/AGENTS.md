@@ -3,7 +3,7 @@
 ## Purpose and layout
 
 - This Manifest V3 extension exports transcripts from supported YouTube tabs as Markdown or clipboard text.
-- In `extensions/llm_youtube_transcripts/`, `background.js` handles tab selection, menus, progress, and retries. `content.js` extracts transcripts, starts Markdown downloads, and writes to the clipboard. Shared URL and parsing code lives in `lib/`. Keep unit tests and fixtures in `test/`. Use `manifest.json` as the source for permissions.
+- In `extensions/llm_youtube_transcripts/`, `background.js` handles tab selection, menus, progress, retries, and Markdown file downloads via `chrome.downloads`. `content.js` extracts and formats transcripts and writes to the clipboard. Shared URL and parsing code lives in `lib/`. Keep unit tests and fixtures in `test/`. Use `manifest.json` as the source for permissions.
 
 ## Product contracts
 

@@ -26,9 +26,10 @@ Use Chrome 140 or later. No build is required.
 `copy-visible` and `download-full` have no default keys. Set them in
 **Options → Change shortcuts** (`chrome://extensions/shortcuts`).
 
-While a full-page capture runs, Chrome shows a banner that says the extension
-"started debugging this browser". The extension detaches as soon as the capture
-ends, and the banner closes.
+A page that fits inside the window is captured at once, with no banner. For a
+page that scrolls, Chrome shows a banner during the capture that says the
+extension "started debugging this browser". The extension detaches as soon as
+the capture ends, and the banner closes.
 
 The badge shows `…` while working and a red `!` when a capture fails. Hover the
 button to read the reason. If the page navigates, closes, or (for a visible-area
@@ -37,15 +38,27 @@ the image and shows `!`.
 
 ## How it works
 
-1. **Full page.** The extension attaches `chrome.debugger` to the tab, waits for
-   the page size to settle (at least 200 ms, then checks every 50 ms for up to
-   1 s), and calls `Page.captureScreenshot` with `captureBeyondViewport`. If the
-   page grows during the capture (for example, lazy-loaded content), it captures
-   again, at most twice more. The scroll position does not change.
-2. **Size limit.** Output stays under 120 megapixels. A larger page is scaled
+1. **Page that fits the window.** The extension first measures the page. If the
+   whole page is visible in the active tab, it captures the tab with
+   `chrome.tabs.captureVisibleTab` and does not use the debugger. With the 1x
+   option, it scales the image down to CSS pixels. It uses the debugger capture
+   below instead when:
+   - the page scrolls, shows a scrollbar, is pinch-zoomed, or cannot be measured;
+   - the tab is in the background, or the page changes size during the capture;
+   - the 1x option is on and the page is zoomed out so far that the screen has
+     less than one pixel per CSS pixel;
+   - you take more than two screenshots in one second, which is Chrome's limit
+     for `captureVisibleTab`.
+2. **Page that scrolls.** The extension attaches `chrome.debugger` to the tab,
+   waits for the page size to settle (at least 200 ms, then checks every 50 ms
+   for up to 1 s), and calls `Page.captureScreenshot` with
+   `captureBeyondViewport`. If the page grows during the capture (for example,
+   lazy-loaded content), it captures again, at most twice more. The scroll
+   position does not change.
+3. **Size limit.** Output stays under 120 megapixels. A larger page is scaled
    down, and the toast and button tooltip show the percentage, for example
    "Scaled to 81%".
-3. **Copy.** The extension writes the PNG to the clipboard from the page's
+4. **Copy.** The extension writes the PNG to the clipboard from the page's
    isolated script world. If the page blocks clipboard access (for example, with
    a `Permissions-Policy` header), a small extension popup opens, copies the
    image, and says "Screenshot copied to the clipboard." If that also fails, or
@@ -53,7 +66,7 @@ the image and shows `!`.
    downloads instead, so a capture is never lost. The button tooltip then says
    so. Only the newest copy writes to the clipboard: if you start a second copy
    before the first one finishes, the first one is saved to Downloads instead.
-4. **Feedback.** When the copy or download finishes, a short toast on the page
+5. **Feedback.** When the copy or download finishes, a short toast on the page
    says what happened, for example "Full page copied and saved" (unless turned
    off). A toast from an earlier capture is removed before the next capture, so
    it never appears in the image. If "copy and download" saves only one of the
@@ -81,9 +94,9 @@ Settings sync with your Chrome profile (`chrome.storage.sync`).
 
 | Permission     | Why                                                                              |
 | -------------- | -------------------------------------------------------------------------------- |
-| `debugger`     | Full-page capture with `Page.captureScreenshot`.                                 |
+| `debugger`     | Captures pages that scroll, with `Page.captureScreenshot`.                       |
 | `activeTab`    | Access to the current tab only after you click, use a shortcut, or use the menu. |
-| `scripting`    | Writes the image to the clipboard and shows the toast in the current tab.        |
+| `scripting`    | Measures the page, writes to the clipboard, and shows the toast in the tab.      |
 | `contextMenus` | The toolbar-button right-click menu.                                             |
 | `storage`      | Saves your options.                                                              |
 | `downloads`    | Saves PNG files, and the fallback when the clipboard is not available.           |
@@ -139,15 +152,19 @@ display scaling), and Linux.
    also try a page titled `CON` or with `:` and `?` in the title.
 6. Right-click the button → **Copy visible area**. Confirm no debugger banner
    appears and the pasted image matches the screen.
-7. Open a page that blocks clipboard access (for example, a page sent with
+7. Open a short page that does not scroll (for example, `https://example.com`).
+   Copy the full page. Confirm no debugger banner appears and the pasted image
+   shows the whole page. On Retina or 150% scaling, repeat with the 1x option
+   and confirm the image width equals the page's CSS width.
+8. Open a page that blocks clipboard access (for example, a page sent with
    `Permissions-Policy: clipboard-write=()`). Copy the full page. Confirm the
    small popup says "Screenshot copied to the clipboard." and the paste works.
-8. Open `chrome://settings` and click the button. Confirm the red `!` badge and
+9. Open `chrome://settings` and click the button. Confirm the red `!` badge and
    the tooltip reason.
-9. Turn off the toast in Options. Copy again. Confirm no toast appears. Turn it
+10. Turn off the toast in Options. Copy again. Confirm no toast appears. Turn it
    back on and download the full page. Confirm the toast says "Full page saved".
-10. Turn on "reduce motion" in the OS. Confirm the toast appears without
+11. Turn on "reduce motion" in the OS. Confirm the toast appears without
     sliding.
-11. Clipboard checks by platform: macOS — paste into Preview (**File → New from
+12. Clipboard checks by platform: macOS — paste into Preview (**File → New from
     Clipboard**); Windows — paste into Paint or Word; Linux — paste into GIMP or
     LibreOffice under both X11 and Wayland.

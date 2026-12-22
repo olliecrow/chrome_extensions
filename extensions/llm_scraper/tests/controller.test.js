@@ -78,6 +78,112 @@ describe('background controller', () => {
     });
   });
 
+  describe('crawl permission requests', () => {
+    const tabId = 7;
+    const url = 'https://example.com';
+    const origins = ['https://example.com/*', 'http://example.com/*'];
+    const settings = { crawlMode: true, maxPages: 8 };
+    const arm = { action: 'arm-crawl', tabId, url, origins, settings };
+    const start = { action: 'start', tabId, startingUrl: url, settings };
+    const cancel = { action: 'cancel-armed-crawl', tabId };
+    let receive;
+    let grant;
+    let manager;
+    let scrape;
+
+    beforeEach((t) => {
+      scrape = t.mock.fn(async () => true);
+      manager = installBackground(chrome, { scraper: { scrape } }).taskManager;
+      receive = lastCallArg(chrome.runtime.onMessage.addListener);
+      grant = lastCallArg(chrome.permissions.onAdded.addListener);
+      assert.deepEqual(dispatch(receive, arm), { success: true });
+    });
+
+    test('starts once when the popup replies during the tab lookup', async () => {
+      grant({ origins });
+      assert.deepEqual(dispatch(receive, start), { success: true });
+      await waitFor(() => manager.getTask(tabId) === null);
+      grant({ origins });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(scrape.mock.callCount(), 1);
+    });
+
+    test('ignores unrelated grants and starts once after all requested access is available', async () => {
+      grant({ origins: ['https://other.example/*'] });
+      assert.equal(chrome.tabs.get.mock.callCount(), 0);
+      grant({ origins: [origins[0]] });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(scrape.mock.callCount(), 0);
+      chrome.permissions.contains.mock.mockImplementation(async () => true);
+      grant({ origins: [origins[1]] });
+      grant({ origins: [origins[1]] });
+      await waitFor(() => scrape.mock.callCount() > 0 && !manager.getTask(tabId));
+      assert.equal(scrape.mock.callCount(), 1);
+      assert.equal(lastCallArg(scrape).settings.maxPages, 8);
+      assert.equal(lastCallArg(scrape).settings.crawlMode, true);
+    });
+
+    test('discards requests on denial, navigation, or tab removal, even during lookup', async () => {
+      for (const clear of [
+        () => dispatch(receive, cancel),
+        () =>
+          lastCallArg(chrome.tabs.onUpdated.addListener)(tabId, { url: 'https://example.com/b' }),
+        () => lastCallArg(chrome.tabs.onRemoved.addListener)(tabId),
+      ]) {
+        dispatch(receive, arm);
+        grant({ origins });
+        clear();
+        grant({ origins });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(scrape.mock.callCount(), 0);
+      }
+    });
+
+    test('expires after 25 seconds even if the worker timer is delayed', async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      dispatch(receive, arm);
+      t.mock.timers.tick(25_000);
+      grant({ origins });
+      assert.equal(chrome.tabs.get.mock.callCount(), 0);
+    });
+
+    for (const reason of ['closed tab', 'changed URL', 'active task']) {
+      test(`discards a granted request on failure (${reason})`, async () => {
+        if (reason === 'closed tab') {
+          chrome.tabs.get.mock.mockImplementationOnce(async () => {
+            throw new Error('No such tab');
+          });
+        } else if (reason === 'changed URL') {
+          chrome.tabs.get.mock.mockImplementationOnce(async () => ({
+            url: 'https://example.com/other',
+          }));
+        } else {
+          manager.createTask(tabId, url, settings);
+        }
+        grant({ origins });
+        await new Promise((resolve) => setImmediate(resolve));
+        manager.removeTask(tabId);
+        grant({ origins });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(scrape.mock.callCount(), 0);
+      });
+    }
+
+    test('rejects arm and cancellation from foreign extensions and tabs', () => {
+      for (const sender of [
+        { id: 'other-extension' },
+        { id: chrome.runtime.id, tab: { id: 99 } },
+      ]) {
+        for (const message of [arm, cancel]) {
+          assert.deepEqual(dispatch(receive, message, sender), {
+            success: false,
+            error: 'Rejected sender',
+          });
+        }
+      }
+    });
+  });
+
   test('finishes each bounded depth before following longer routes to shared pages', async () => {
     const routes = {
       '/': ['/fast', '/slow'],

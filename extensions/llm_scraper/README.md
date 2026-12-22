@@ -21,6 +21,8 @@ Single-page capture uses temporary access to the open tab. Only **Crawl sub-page
 4. Press Stop to cancel. Pages already captured are saved.
 5. Press Copy Markdown after a run completes to copy the generated Markdown to the clipboard (available for outputs up to 2,000,000 characters).
 
+If Chrome closes the popup during the permission prompt, grant access within 25 seconds to start the crawl automatically. Keep the original tab open at the same URL.
+
 Reopen the popup to see status, progress, failures, recent logs, and copy availability. Closing the tab or changing its URL clears its saved summary and copyable text. The downloaded file and system clipboard remain unchanged.
 
 Crawl settings are disabled until you select **Crawl sub-pages** and while a task runs. Use Tab to focus controls and the scrollable log. Status colors indicate progress, success, or failure independently of the site name.

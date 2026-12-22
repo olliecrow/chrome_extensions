@@ -1,13 +1,14 @@
 import { TaskManager } from './taskManager.js';
 import { PageScraper } from './scraper.js';
 import { MarkdownBuilder } from './markdownBuilder.js';
-import { generateFilename, splitText } from '../shared/utils.js';
+import { generateFilename, isValidUrl, siteOrigins, splitText } from '../shared/utils.js';
 import { ensureOffscreenDocument, holdOffscreenDocument } from './offscreenDoc.js';
 
 // Chrome rejects a message above 64 MiB. A JSON-escaped character takes
 // at most 6 bytes, so 4 Mi characters per message stays below that.
 const DOWNLOAD_CHUNK_CHARS = 4 * 1024 * 1024;
 
+const ARMED_CRAWL_TTL_MS = 25_000;
 const DATA_URL_LIMIT = 2 * 1024 * 1024;
 
 function smallDownloadUrl(content) {
@@ -68,6 +69,16 @@ function isTrustedSender(sender, runtimeId) {
 export function installBackground(chromeApi, services = {}) {
   const taskManager = services.taskManager ?? new TaskManager();
   const scraper = services.scraper ?? new PageScraper(taskManager, chromeApi);
+
+  const armedCrawls = new Map();
+  // A quick crawl can finish before an open popup receives its permission callback.
+  const autoStarted = new Set();
+
+  function clearCrawlRequest(tabId) {
+    clearTimeout(armedCrawls.get(tabId)?.timer);
+    armedCrawls.delete(tabId);
+    autoStarted.delete(tabId);
+  }
 
   function processTask(task) {
     return holdOffscreenDocument(chromeApi, async () => {
@@ -233,6 +244,83 @@ export function installBackground(chromeApi, services = {}) {
     }
   }
 
+  function startTask(tabId, startingUrl, settings) {
+    try {
+      const task = taskManager.createTask(tabId, startingUrl, settings ?? {});
+      taskManager.sendStatus(tabId, { status: 'Starting scraping task...' });
+      processTask(task).catch(async (error) => {
+        const processed = task.contentMap.size;
+        const failed = task.failures.size;
+        const skipped = task.skippedCount;
+        await taskManager.recordSummary(
+          task,
+          {
+            status: 'Task failed',
+            tone: 'error',
+            processed,
+            total: processed,
+            failed,
+            skipped,
+            logs: [...task.logs, error.message],
+          },
+          null,
+          chromeApi.tabs
+        );
+        taskManager.sendStatus(tabId, {
+          done: true,
+          status: 'Task failed',
+          tone: 'error',
+          debug: error.message,
+          processed,
+          total: processed,
+          failed,
+          skipped,
+          hasMarkdown: false,
+        });
+      });
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  }
+
+  async function startArmedCrawl(tabId, request, added) {
+    const { url, settings, origins, armedAt } = request;
+    // Chrome reports only new origins if the site already had partial access.
+    if (
+      !origins.every((origin) => added.includes(origin)) &&
+      !(await chromeApi.permissions.contains({ origins }).catch(() => false))
+    ) {
+      return;
+    }
+    const tab = await chromeApi.tabs.get(tabId).catch(() => null);
+    // Start, cancellation, navigation or another grant can win during the lookup.
+    if (armedCrawls.get(tabId) !== request) {
+      return;
+    }
+    clearCrawlRequest(tabId);
+    if (
+      Date.now() - armedAt >= ARMED_CRAWL_TTL_MS ||
+      tab?.url !== url ||
+      taskManager.getTask(tabId)
+    ) {
+      return;
+    }
+    if (startTask(tabId, url, settings).success) {
+      autoStarted.add(tabId);
+    }
+  }
+
+  chromeApi.permissions?.onAdded?.addListener(({ origins = [] }) => {
+    for (const [tabId, request] of armedCrawls) {
+      if (Date.now() - request.armedAt >= ARMED_CRAWL_TTL_MS) {
+        clearCrawlRequest(tabId);
+      } else if (request.origins.some((origin) => origins.includes(origin))) {
+        void startArmedCrawl(tabId, request, origins);
+      }
+    }
+  });
+
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isTrustedSender(sender, chromeApi.runtime.id)) {
       sendResponse({ success: false, error: 'Rejected sender' });
@@ -244,6 +332,33 @@ export function installBackground(chromeApi, services = {}) {
       return false;
     }
 
+    if (message.action === 'arm-crawl') {
+      const { tabId, url, settings, origins } = message;
+      const allowed = isValidUrl(url) ? siteOrigins(url) : [];
+      if (
+        !Number.isInteger(tabId) ||
+        settings?.crawlMode !== true ||
+        !Array.isArray(origins) ||
+        !origins.length ||
+        !origins.every((origin) => allowed.includes(origin))
+      ) {
+        sendResponse({ success: false, error: 'Invalid crawl request' });
+        return false;
+      }
+      clearCrawlRequest(tabId);
+      const timer = setTimeout(() => clearCrawlRequest(tabId), ARMED_CRAWL_TTL_MS);
+      timer.unref?.();
+      armedCrawls.set(tabId, { url, settings, origins, armedAt: Date.now(), timer });
+      sendResponse({ success: true });
+      return false;
+    }
+
+    if (message.action === 'cancel-armed-crawl') {
+      clearCrawlRequest(message.tabId);
+      sendResponse({ success: true });
+      return false;
+    }
+
     if (message.action === 'start') {
       const { tabId, startingUrl, settings } = message;
       if (typeof tabId !== 'number' || !startingUrl) {
@@ -251,44 +366,13 @@ export function installBackground(chromeApi, services = {}) {
         return false;
       }
 
-      try {
-        const task = taskManager.createTask(tabId, startingUrl, settings ?? {});
-        taskManager.sendStatus(tabId, { status: 'Starting scraping task...' });
-        processTask(task).catch(async (error) => {
-          const processed = task.contentMap.size;
-          const failed = task.failures.size;
-          const skipped = task.skippedCount;
-          await taskManager.recordSummary(
-            task,
-            {
-              status: 'Task failed',
-              tone: 'error',
-              processed,
-              total: processed,
-              failed,
-              skipped,
-              logs: [...task.logs, error.message],
-            },
-            null,
-            chromeApi.tabs
-          );
-          taskManager.sendStatus(tabId, {
-            done: true,
-            status: 'Task failed',
-            tone: 'error',
-            debug: error.message,
-            processed,
-            total: processed,
-            failed,
-            skipped,
-            hasMarkdown: false,
-          });
-        });
-        sendResponse({ success: true });
-      } catch (error) {
-        sendResponse({ success: false, error: error.message });
-      }
-
+      const alreadyStarted = settings?.crawlMode && autoStarted.has(tabId);
+      clearCrawlRequest(tabId);
+      sendResponse(
+        alreadyStarted
+          ? { success: true, alreadyStarted: true }
+          : startTask(tabId, startingUrl, settings)
+      );
       return false;
     }
 
@@ -409,11 +493,13 @@ export function installBackground(chromeApi, services = {}) {
 
   chromeApi.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo.url !== undefined) {
+      clearCrawlRequest(tabId);
       taskManager.clearTabHistory(tabId);
     }
   });
 
   chromeApi.tabs?.onRemoved?.addListener((tabId) => {
+    clearCrawlRequest(tabId);
     taskManager.clearTabHistory(tabId);
   });
 

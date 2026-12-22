@@ -3,6 +3,7 @@ import { screenshotFilename } from './lib/filename.js';
 import { restrictedReason } from './lib/restricted-url.js';
 import { loadSettings } from './lib/settings.js';
 import { captureWhenStable } from './lib/settle.js';
+import { fitsViewport } from './lib/viewport-fit.js';
 
 const CDP_VERSION = '1.3';
 // The only DevTools protocol methods this extension may send. Never add
@@ -23,6 +24,9 @@ const DOWNLOAD_WAIT_MS = 25_000;
 // took 33 s to copy in tests.
 const IN_PAGE_MS = 15_000;
 const IN_PAGE_MS_PER_BYTE = 1_000 / (10 * 1024 * 1024);
+// For each step of the capture without the debugger. A page that takes longer
+// gets the debugger capture instead, which waits longer.
+const FITTING_PAGE_STEP_MS = 3_000;
 const TOAST_MS = 2_500;
 const TOAST_LONG_MS = 5_000; // For warnings and notices, which take longer to read.
 const PAGE_CHANGED = 'The page changed during the capture, so the screenshot was discarded.';
@@ -151,11 +155,86 @@ async function captureFullPage(tabId, { resolution, forClipboard, signal }) {
 }
 
 async function captureVisible(tab, signal) {
-  const dataUrl = await abortable(
-    chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }),
-    signal
+  for (let attempt = 0; ; attempt += 1) {
+    signal.throwIfAborted();
+    try {
+      const dataUrl = await abortable(
+        chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }),
+        signal
+      );
+      return { base64: dataUrl.slice(dataUrl.indexOf(',') + 1), downscalePercent: null };
+    } catch (error) {
+      if (attempt === 0 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/i.test(errorText(error))) {
+        await abortable(new Promise((resolve) => setTimeout(resolve, 550)), signal);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+/** Resizes a PNG to exactly width x height. Returns it unchanged if it has that size already. */
+async function resizePng(base64, width, height) {
+  const bitmap = await createImageBitmap(
+    new Blob([Uint8Array.fromBase64(base64)], { type: 'image/png' })
   );
-  return { base64: dataUrl.slice(dataUrl.indexOf(',') + 1), downscalePercent: null };
+  try {
+    if (bitmap.width === width && bitmap.height === height) {
+      return base64;
+    }
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext('2d');
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(bitmap, 0, 0, width, height);
+    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    return new Uint8Array(await blob.arrayBuffer()).toBase64();
+  } finally {
+    bitmap.close();
+  }
+}
+
+/**
+ * Captures a page that fits inside the viewport without the debugger, so Chrome
+ * shows no banner. Resolves with null when the page does not fit, the tab is not
+ * the active one, or anything fails: the caller then uses captureFullPage().
+ */
+async function captureFittingPage(tab, resolution) {
+  // Its own watch: a full-page job may go on after the tab stops being active,
+  // but captureVisibleTab would then show another tab.
+  const watch = watchTarget(tab, { stayActive: true });
+  const measurePage = () =>
+    inPage(tab.id, { timeoutMs: FITTING_PAGE_STEP_MS }, measureViewportInPage);
+  try {
+    await watch.verify();
+    const before = await measurePage();
+    if (!fitsViewport(before, resolution)) {
+      return null;
+    }
+    await watch.verify();
+    const shot = await captureVisible(
+      tab,
+      AbortSignal.any([watch.signal, AbortSignal.timeout(FITTING_PAGE_STEP_MS)])
+    );
+    // The page may have grown, scrolled, or been resized during the capture.
+    const after = await measurePage();
+    await watch.verify();
+    const { viewportWidth, viewportHeight } = before;
+    if (
+      !fitsViewport(after, resolution) ||
+      after.viewportWidth !== viewportWidth ||
+      after.viewportHeight !== viewportHeight
+    ) {
+      return null;
+    }
+    if (resolution === 'css') {
+      shot.base64 = await resizePng(shot.base64, viewportWidth, viewportHeight);
+    }
+    return shot;
+  } catch {
+    return null;
+  } finally {
+    watch.dispose();
+  }
 }
 
 /**
@@ -207,6 +286,25 @@ function watchTarget(tab, { stayActive }) {
 // anything outside themselves. They keep the toast in a symbol-keyed property
 // of the isolated world's globalThis: the page's scripts cannot reach it, and,
 // unlike a named property, it never resolves to a page element by its id.
+
+function measureViewportInPage() {
+  const root = document.documentElement;
+  const { body } = document;
+  // The element whose client size is the viewport: <body> in quirks mode.
+  const viewport = document.scrollingElement ?? root;
+  return {
+    contentWidth: Math.max(root.scrollWidth, body?.scrollWidth ?? 0),
+    contentHeight: Math.max(root.scrollHeight, body?.scrollHeight ?? 0),
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    clientWidth: viewport.clientWidth,
+    clientHeight: viewport.clientHeight,
+    scrollX: window.scrollX,
+    scrollY: window.scrollY,
+    pinchScale: window.visualViewport.scale,
+    devicePixelRatio: window.devicePixelRatio,
+  };
+}
 
 async function removeToastInPage() {
   const key = Symbol.for('fullPageScreenshot.toast');
@@ -596,14 +694,19 @@ async function run(command, clickedTab) {
         await inPage(tab.id, {}, removeToastInPage);
         await watch.verify();
       }
-      shot =
-        job.scope === 'visible'
-          ? await captureVisible(tab, watch.signal)
-          : await captureFullPage(tab.id, {
-              resolution: settings.resolution,
-              forClipboard: job.copy && !job.download,
-              signal: watch.signal,
-            });
+      if (job.scope === 'visible') {
+        shot = await captureVisible(tab, watch.signal);
+      } else {
+        shot = await captureFittingPage(tab, settings.resolution);
+        if (!shot) {
+          await watch.verify(); // Never show the debugger banner for a canceled job.
+          shot = await captureFullPage(tab.id, {
+            resolution: settings.resolution,
+            forClipboard: job.copy && !job.download,
+            signal: watch.signal,
+          });
+        }
+      }
       await watch.verify();
     } finally {
       watch.dispose();

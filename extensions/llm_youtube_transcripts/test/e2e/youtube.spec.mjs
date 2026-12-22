@@ -22,6 +22,18 @@ const WATCH_PAGE = buildWatchPage('Fixture Video');
 
 let ext;
 
+// Records the filenames the extension asks for. The harness renames files on
+// disk, so chrome.downloads.search cannot show them.
+const recordDownloadNames = () =>
+  ext.sw.evaluate(() => {
+    globalThis.downloadNames = [];
+    const download = chrome.downloads.download.bind(chrome.downloads);
+    chrome.downloads.download = (options) => {
+      globalThis.downloadNames.push(options.filename);
+      return download(options);
+    };
+  });
+
 test.afterEach(async () => {
   await ext?.close();
 });
@@ -32,16 +44,58 @@ test('toolbar click exports the open video transcript as Markdown', async () => 
   });
   const page = ext.context.pages()[0];
   await page.goto(VIDEO_URL);
+  await recordDownloadNames();
 
   // chrome.action.onClicked calls exportAllYouTubeTabs; call it the same way.
   await ext.sw.evaluate(() => exportAllYouTubeTabs());
 
   const download = await ext.waitForDownload();
-  expect(download.filename).toMatch(/^YouTube-Fixture-Video-.*\.md$/);
+  expect(await ext.sw.evaluate(() => globalThis.downloadNames)).toEqual([
+    expect.stringMatching(/^YouTube-Fixture-Video-.*\.md$/),
+  ]);
   expect(download.content).toContain('Fixture Video');
   expect(download.content).toContain(VIDEO_URL);
   expect(download.content).toContain('Fixture sentence 1.');
   expect(download.content).toContain('Fixture sentence 9.');
+  ext.assertClean();
+});
+
+test('exporting the same YouTube tab twice in a row succeeds both times without blocking', async () => {
+  ext = await launchExtension('llm_youtube_transcripts', {
+    fixtures: { [VIDEO_URL]: { body: WATCH_PAGE, contentType: 'text/html' } },
+  });
+  const page = ext.context.pages()[0];
+  await page.goto(VIDEO_URL);
+  await recordDownloadNames();
+
+  await ext.sw.evaluate(() => handleCommand('export-current'));
+  const first = await ext.waitForDownload();
+
+  await ext.sw.evaluate(() => handleCommand('export-current'));
+  const second = await ext.waitForDownload();
+
+  const names = await ext.sw.evaluate(() => globalThis.downloadNames);
+  expect(names).toHaveLength(2);
+  for (const name of names) {
+    expect(name).toMatch(/^YouTube-Fixture-Video-.*\.md$/);
+  }
+
+  for (const download of [first, second]) {
+    expect(download.content).toContain('Fixture Video');
+    expect(download.content).toContain(VIDEO_URL);
+    expect(download.content).toContain('Fixture sentence 1.');
+    expect(download.content).toContain('Fixture sentence 9.');
+  }
+
+  const items = await ext.sw.evaluate(() => chrome.downloads.search({}));
+  expect(items).toHaveLength(2);
+  expect(items.every((item) => item.state === 'complete')).toBe(true);
+
+  const badge = await ext.sw.evaluate(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return chrome.action.getBadgeText({ tabId: tab.id });
+  });
+  expect(badge).toBe('✓');
   ext.assertClean();
 });
 
@@ -65,14 +119,18 @@ test('multi-tab batch export downloads Markdown for every open YouTube tab', asy
   await firstPage.goto(firstUrl);
   const secondPage = await ext.context.newPage();
   await secondPage.goto(secondUrl);
+  await recordDownloadNames();
 
   await ext.sw.evaluate(() => exportAllYouTubeTabs());
 
   const downloads = [await ext.waitForDownload(), await ext.waitForDownload()];
-  const first = downloads.find((item) => /^YouTube-First-Batch-Video-.*\.md$/.test(item.filename));
-  const second = downloads.find((item) =>
-    /^YouTube-Second-Batch-Video-.*\.md$/.test(item.filename)
-  );
+  const names = await ext.sw.evaluate(() => globalThis.downloadNames);
+  expect(names).toHaveLength(2);
+  expect(names.some((name) => /^YouTube-First-Batch-Video-.*\.md$/.test(name))).toBe(true);
+  expect(names.some((name) => /^YouTube-Second-Batch-Video-.*\.md$/.test(name))).toBe(true);
+
+  const first = downloads.find((item) => item.content.includes('First Batch Video'));
+  const second = downloads.find((item) => item.content.includes('Second Batch Video'));
 
   expect(first).toBeTruthy();
   expect(first.content).toContain('First Batch Video');
@@ -102,17 +160,53 @@ test('long Unicode CJK title exports cleanly within cross-platform filename byte
   });
   const page = ext.context.pages()[0];
   await page.goto(VIDEO_URL);
+  await recordDownloadNames();
 
   await ext.sw.evaluate(() => exportAllYouTubeTabs());
 
   const download = await ext.waitForDownload();
-  expect(download.filename).toMatch(/^YouTube-.*\.md$/);
-  expect(download.filename.isWellFormed()).toBe(true);
-  expect(Buffer.byteLength(download.filename, 'utf8')).toBeLessThanOrEqual(255);
-  expect(download.filename).toContain('日本語テスト動画解説字幕記録');
+  const [filename] = await ext.sw.evaluate(() => globalThis.downloadNames);
+  expect(filename).toMatch(/^YouTube-.*\.md$/);
+  expect(filename.isWellFormed()).toBe(true);
+  expect(Buffer.byteLength(filename, 'utf8')).toBeLessThanOrEqual(255);
+  expect(filename).toContain('日本語テスト動画解説字幕記録');
   expect(download.content).toContain(cjkTitle);
   expect(download.content).toContain(VIDEO_URL);
   expect(download.content).toContain('Fixture sentence 1.');
+  ext.assertClean();
+});
+
+test('joined-emoji and Persian ZWNJ titles export cleanly through chrome.downloads', async () => {
+  const emojiUrl = 'https://www.youtube.com/watch?v=emoji123456';
+  const persianUrl = 'https://www.youtube.com/watch?v=persian1234';
+  const emojiTitle = 'Family 👨‍👩‍👧 vlog';
+  const persianTitle = 'آموزش می‌خواهم';
+
+  ext = await launchExtension('llm_youtube_transcripts', {
+    fixtures: {
+      [emojiUrl]: {
+        body: buildWatchPage(emojiTitle),
+        contentType: 'text/html; charset=utf-8',
+      },
+      [persianUrl]: {
+        body: buildWatchPage(persianTitle),
+        contentType: 'text/html; charset=utf-8',
+      },
+    },
+  });
+  const firstPage = ext.context.pages()[0];
+  await firstPage.goto(emojiUrl);
+  const secondPage = await ext.context.newPage();
+  await secondPage.goto(persianUrl);
+  await recordDownloadNames();
+
+  await ext.sw.evaluate(() => exportAllYouTubeTabs());
+
+  const downloads = [await ext.waitForDownload(), await ext.waitForDownload()];
+  const names = await ext.sw.evaluate(() => globalThis.downloadNames);
+  expect(names).toHaveLength(2);
+  expect(downloads.some((d) => d.content.includes(emojiTitle))).toBe(true);
+  expect(downloads.some((d) => d.content.includes(persianTitle))).toBe(true);
   ext.assertClean();
 });
 
@@ -134,12 +228,14 @@ for (const api of ['default clipboard handling', 'execCommand']) {
           func: () => {
             navigator.clipboard.writeText = async () => {
               while (navigator.userActivation.isActive) {
-                await new Promise(resolve => setTimeout(resolve, 100));
+                await new Promise((resolve) => setTimeout(resolve, 100));
               }
               throw new Error('Async clipboard unavailable');
             };
             document.addEventListener('copy', () => {
-              document.documentElement.dataset.copyGesture = String(navigator.userActivation.isActive);
+              document.documentElement.dataset.copyGesture = String(
+                navigator.userActivation.isActive
+              );
             });
           },
         });
@@ -175,18 +271,23 @@ for (const host of ['m.youtube.com', 'youtube.com']) {
       fixtures: {
         [video]: { body, contentType: 'text/html' },
         [innertube]: { body: '{}', contentType: 'application/json' },
-        [timedText]: { body: '<transcript><text>Same-origin cue</text></transcript>', contentType: 'text/xml' },
+        [timedText]: {
+          body: '<transcript><text>Same-origin cue</text></transcript>',
+          contentType: 'text/xml',
+        },
       },
     });
     const requests = [];
     const page = ext.context.pages()[0];
-    page.on('request', request => requests.push(request.url()));
+    page.on('request', (request) => requests.push(request.url()));
     await page.goto(video);
+    await recordDownloadNames();
     await ext.sw.evaluate(() => handleCommand('export-current'));
     const download = await ext.waitForDownload();
+    const [filename] = await ext.sw.evaluate(() => globalThis.downloadNames);
     expect(requests).toContain(innertube);
     expect(requests).toContain(timedText);
-    expect(download.filename).toMatch(/^YouTube-C\+\+-vector-vs-list-/);
+    expect(filename).toMatch(/^YouTube-C\+\+-vector-vs-list-/);
     expect(download.content).toContain('C++ <vector> vs <list>');
     expect(download.content).toContain('Same-origin cue');
     ext.assertClean();

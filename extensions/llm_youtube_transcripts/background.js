@@ -10,6 +10,7 @@ const pendingExtractions = new Map();
 const badgeTimers = new Map();
 
 const PLAYER_SNAPSHOT_TIMEOUT_MS = 5000;
+const DOWNLOAD_WAIT_MS = 20000;
 const YOUTUBE_DOCUMENT_URL_PATTERNS = [
   'https://youtube.com/*',
   'https://www.youtube.com/*',
@@ -187,7 +188,8 @@ async function runTranscriptAction(tab, mode = 'markdown', {
     };
   }
 
-  activeOperations.set(tabId, mode);
+  const extractionMode = mode === 'clipboard' ? 'clipboard' : 'markdown';
+  activeOperations.set(tabId, extractionMode);
 
   let extractionPromise = null;
 
@@ -208,13 +210,16 @@ async function runTranscriptAction(tab, mode = 'markdown', {
 
     await chrome.tabs.sendMessage(tabId, {
       type: 'START_EXTRACTION',
-      mode,
+      mode: extractionMode,
       snapshot,
       expectedVideoId: liveVideoId,
       requestId
     });
 
     const data = await extractionPromise;
+    if (extractionMode === 'markdown') {
+      await downloadMarkdown(data?.markdown, data?.filename);
+    }
     if (showTabBadge) {
       showBadge(tabId, '✓', '#4CAF50', 2000);
     }
@@ -240,7 +245,7 @@ async function runTranscriptAction(tab, mode = 'markdown', {
     return {
       ok: false,
       code: errorCode,
-      noCaptions: error.noCaptions === true,
+      noCaptions: error?.noCaptions === true,
       error: errorMessage,
       filename: null
     };
@@ -283,7 +288,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   switch (message.type) {
     case 'EXTRACTION_SUCCESS':
-      activeOperations.delete(tabId);
       settlePendingExtraction(tabId, null, message.data || null);
       sendResponse?.({ ok: true });
       break;
@@ -567,6 +571,128 @@ function settlePendingExtraction(tabId, error = null, result = undefined) {
 
   const rejectionReason = error instanceof Error ? error : new Error(String(error));
   reject(rejectionReason);
+}
+
+function encodeUtf8Base64(text) {
+  const bytes = new TextEncoder().encode(text);
+  if (typeof bytes.toBase64 === 'function') {
+    return bytes.toBase64();
+  }
+  const CHUNK_SIZE = 0x8000;
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK_SIZE)));
+  }
+  return btoa(parts.join(''));
+}
+
+function markdownToDataUrl(markdown) {
+  return `data:text/markdown;charset=utf-8;base64,${encodeUtf8Base64(markdown)}`;
+}
+
+function waitForDownload(id, timeoutMs = DOWNLOAD_WAIT_MS) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, state) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      chrome.downloads?.onChanged?.removeListener(onChanged);
+      if (error) {
+        reject(error);
+      } else {
+        resolve(state);
+      }
+    };
+    const check = (state, reason) => {
+      if (state === 'complete') {
+        finish(null, 'complete');
+      } else if (state === 'interrupted') {
+        const err = new Error(`Download failed (${reason || 'unknown reason'})`);
+        err.code = 'OUTPUT_FAILED';
+        finish(err);
+      }
+    };
+    const onChanged = (delta) => {
+      if (delta?.id === id && delta.state) {
+        check(delta.state.current, delta.error?.current);
+      }
+    };
+    const timer = setTimeout(() => finish(null, 'pending'), timeoutMs);
+    chrome.downloads?.onChanged?.addListener(onChanged);
+    if (typeof chrome.downloads?.search === 'function') {
+      Promise.resolve(chrome.downloads.search({ id }))
+        .then((items) => {
+          const item = items?.[0];
+          if (item) {
+            check(item.state, item.error);
+          }
+        })
+        .catch(() => undefined);
+    }
+  });
+}
+
+async function downloadMarkdown(markdown, filename, timeoutMs = DOWNLOAD_WAIT_MS) {
+  if (
+    typeof markdown !== 'string' ||
+    typeof filename !== 'string' ||
+    !filename ||
+    /[/\\]/.test(filename)
+  ) {
+    const err = new Error('Missing or invalid transcript download payload');
+    err.code = 'OUTPUT_FAILED';
+    throw err;
+  }
+  if (typeof chrome.downloads?.download !== 'function') {
+    const err = new Error('Chrome downloads API is unavailable');
+    err.code = 'OUTPUT_FAILED';
+    throw err;
+  }
+
+  const url = markdownToDataUrl(markdown);
+  let downloadId;
+  try {
+    downloadId = await chrome.downloads.download({
+      url,
+      filename,
+      conflictAction: 'uniquify',
+      saveAs: false
+    });
+  } catch (error) {
+    if (/filename/i.test(error?.message || '')) {
+      try {
+        downloadId = await chrome.downloads.download({
+          url,
+          filename: `YouTube-transcript-${Date.now()}.md`,
+          conflictAction: 'uniquify',
+          saveAs: false
+        });
+      } catch (retryError) {
+        const err = new Error(retryError?.message || 'Download failed');
+        err.code = 'OUTPUT_FAILED';
+        throw err;
+      }
+    } else {
+      const err = new Error(error?.message || 'Download failed');
+      err.code = 'OUTPUT_FAILED';
+      throw err;
+    }
+  }
+
+  if (typeof downloadId !== 'number') {
+    const err = new Error('Download did not start');
+    err.code = 'OUTPUT_FAILED';
+    throw err;
+  }
+
+  if (typeof chrome.downloads.onChanged?.addListener !== 'function') {
+    return 'started';
+  }
+
+  return waitForDownload(downloadId, timeoutMs);
 }
 
 function isSupportedYouTubeVideoUrl(tabUrl) {

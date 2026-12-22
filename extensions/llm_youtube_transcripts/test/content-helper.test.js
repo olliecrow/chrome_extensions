@@ -15,9 +15,9 @@ const contentScript = fs.readFileSync(path.join(__dirname, '..', 'content.js'), 
   window.__testHooks = {
     acceptSnapshot,
     announceToScreenReader,
+    buildMarkdownFilename,
     closeOpenedTranscript,
     copyToClipboard,
-    downloadAsMarkdown,
     extractFromCaptionTracks,
     extractMetadata,
     extractTextFromXML,
@@ -156,10 +156,7 @@ test('keeps filenames usable on common file systems', () => {
   assert.equal(transcriptParser.sanitizeFilename(`${'a'.repeat(99)}.tail`), 'a'.repeat(99));
 });
 
-test('keeps download titles within character and UTF-8 byte limits', (t) => {
-  t.mock.method(context.document, 'createElement', () => ({ style: {}, click() {}, remove() {} }));
-  t.mock.method(context, 'setTimeout', callback => callback());
-
+test('keeps download titles within character and UTF-8 byte limits', () => {
   for (const [input, expected] of [
     ['漢'.repeat(120), '漢'.repeat(60)],
     ['😀'.repeat(120), '😀'.repeat(45)],
@@ -172,10 +169,10 @@ test('keeps download titles within character and UTF-8 byte limits', (t) => {
     assert.equal(title, expected);
     assert.ok(Array.from(title).length <= 100);
     assert.ok(Buffer.byteLength(title) <= 180);
-    const result = context.window.__testHooks.downloadAsMarkdown('body', input);
-    assert.equal(result.success, true);
-    assert.ok(result.filename.startsWith(`YouTube-${expected}-`));
-    const filename = `${result.filename}.crdownload`;
+    const builtFilename = context.window.__testHooks.buildMarkdownFilename(input);
+    assert.ok(builtFilename.startsWith(`YouTube-${expected}-`));
+    assert.ok(builtFilename.endsWith('.md'));
+    const filename = `${builtFilename}.crdownload`;
     assert.ok(Buffer.byteLength(filename) <= 222);
     assert.equal(Buffer.from(filename).toString('utf8'), filename);
   }
@@ -1514,63 +1511,57 @@ test('copyToClipboard fallback uses fixed transparent textarea, preventScroll fo
   }
 });
 
-test('downloadAsMarkdown removes anchor, delays revokeObjectURL by 15000ms, and catches click errors', () => {
+test('performExtraction in markdown mode sends formatted markdown and filename to background without anchor or Blob downloads', async () => {
   const savedCreateElement = context.document.createElement;
   const savedCreateObjectURL = context.URL.createObjectURL;
-  const savedRevokeObjectURL = context.URL.revokeObjectURL;
-  const savedSetTimeout = context.setTimeout;
-  const savedError = console.error;
+  const savedConnect = context.chrome.runtime.connect;
+  const savedSendMessage = context.chrome.runtime.sendMessage;
 
-  const revoked = [];
-  const timers = [];
-  let anchorShouldThrow = false;
-  let lastAnchor = null;
+  const sent = [];
+  const createdTags = [];
+  let blobUrlCalls = 0;
 
-  context.URL.createObjectURL = () => 'blob:mock-url';
-  context.URL.revokeObjectURL = url => revoked.push(url);
-  context.setTimeout = (fn, delay) => {
-    timers.push({ fn, delay });
-    return timers.length;
+  context.chrome.runtime.connect = () => ({ postMessage() {}, disconnect() {} });
+  context.chrome.runtime.sendMessage = msg => {
+    sent.push(msg);
+    return Promise.resolve({ ok: true });
   };
-  context.document.createElement = () => {
-    lastAnchor = {
-      style: {},
-      removed: false,
-      clicked: false,
-      click() {
-        this.clicked = true;
-        if (anchorShouldThrow) throw new Error('download blocked');
-      },
-      remove() { this.removed = true; }
-    };
-    return lastAnchor;
+  context.URL.createObjectURL = () => {
+    blobUrlCalls++;
+    return 'blob:must-not-be-called';
   };
-  console.error = () => {};
+  context.document.createElement = tag => {
+    createdTags.push(tag);
+    return { getAttribute() { return null; }, setAttribute() {}, style: {} };
+  };
+
+  const panel = transcriptPanel([transcriptSegment('First cue.'), transcriptSegment('Second cue.')]);
 
   try {
-    const ok = context.window.__testHooks.downloadAsMarkdown('body', 'My Video');
-    assert.equal(ok.success, true);
-    assert.match(ok.filename, /^YouTube-My-Video-.*\.md$/);
-    assert.equal(lastAnchor.clicked, true);
-    assert.equal(lastAnchor.removed, true);
-    assert.equal(revoked.length, 0, 'blob URL stays alive until delayed timer');
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].delay, 15000);
-    timers[0].fn();
-    assert.deepEqual(revoked, ['blob:mock-url']);
+    await withPage({
+      title: 'My Video - YouTube',
+      querySelector: selector => selector.includes('engagement-panel') || selector.includes('transcript-segment') ? panel : null
+    }, async () => {
+      await context.window.__testHooks.performExtraction('markdown', null, 55);
+    });
 
-    anchorShouldThrow = true;
-    const failed = context.window.__testHooks.downloadAsMarkdown('body', 'My Video');
-    assert.equal(failed.success, false);
-    assert.equal(failed.error, 'download blocked');
-    assert.equal(lastAnchor.removed, true);
-    assert.equal(revoked.length, 2, 'blob URL revoked immediately on failure');
+    assert.equal(blobUrlCalls, 0, 'content.js must not call URL.createObjectURL');
+    assert.equal(createdTags.includes('a'), false, 'content.js must not create <a> download elements');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, 'EXTRACTION_SUCCESS');
+    assert.equal(sent[0].requestId, 55);
+    assert.equal(sent[0].data.mode, 'markdown');
+    assert.equal(sent[0].data.videoId, 'kxpbdFMgPJ4');
+    assert.match(sent[0].data.filename, /^YouTube-My-Video-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.md$/);
+    assert.equal(
+      sent[0].data.markdown,
+      'My Video\nhttps://www.youtube.com/watch?v=kxpbdFMgPJ4\n\nFirst cue.\nSecond cue.'
+    );
   } finally {
     context.document.createElement = savedCreateElement;
     context.URL.createObjectURL = savedCreateObjectURL;
-    context.URL.revokeObjectURL = savedRevokeObjectURL;
-    context.setTimeout = savedSetTimeout;
-    console.error = savedError;
+    context.chrome.runtime.connect = savedConnect;
+    context.chrome.runtime.sendMessage = savedSendMessage;
   }
 });
 

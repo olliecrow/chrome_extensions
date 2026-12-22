@@ -3,11 +3,12 @@
 ## Purpose and layout
 
 - This Manifest V3 extension copies or downloads a PNG of the full page or the visible area.
-- In `extensions/full_page_screenshot/`: `background.js` (module service worker) runs capture and delivery. Pure logic lives in `lib/`: `capture-plan.js` (clip and 120 Mpx budget), `settle.js` (layout settle and retry), `restricted-url.js`, `filename.js`, `settings.js`. `copy.html`/`copy.js` is the fallback clipboard popup; `options.*` is the options page. Unit tests are `test/*.test.js`; real-Chromium E2E tests are `test/e2e/` (`png.mjs` is a streaming PNG reader for them).
+- In `extensions/full_page_screenshot/`: `background.js` (module service worker) runs capture and delivery. Pure logic lives in `lib/`: `capture-plan.js` (clip and 120 Mpx budget), `settle.js` (layout settle and retry), `viewport-fit.js` (whether the debugger is needed), `restricted-url.js`, `filename.js`, `settings.js`. `copy.html`/`copy.js` is the fallback clipboard popup; `options.*` is the options page. Unit tests are `test/*.test.js`; real-Chromium E2E tests are `test/e2e/` (`png.mjs` is a streaming PNG reader for them).
 - `manifest.json` is the source of truth for permissions.
 
 ## Product contracts
 
+- A full-page job tries `captureFittingPage()` first: a page that fits the viewport in the active tab is captured with `captureVisibleTab`, with no debugger and no banner. Every other case, including any failure or doubt, falls through to `captureFullPage()` (`chrome.debugger`); the quick path must never fail a job. It has its own `watchTarget(tab, { stayActive: true })`, and it verifies the tab and measures the page before and after the capture. With `resolution: 'css'`, both paths give the CSS-pixel size. Chrome allows two `captureVisibleTab` calls per second; a third falls back to the debugger, so E2E tests must space them out.
 - Over CDP, send only `Page.getLayoutMetrics` and `Page.captureScreenshot`, through the guarded `cdp()` helper. Never send `Runtime.*` or any method that reads or changes page content. `test/manifest.test.js` enforces this.
 - Keep permissions exactly `debugger`, `activeTab`, `scripting`, `contextMenus`, `storage`, `downloads`. No host permissions, content scripts, `offscreen`, `tabs`, or `clipboardWrite`. No network calls.
 - Always detach the debugger in `finally`. Check `restrictedReason()` before attaching and before the badge shows `…`.

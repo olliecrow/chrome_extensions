@@ -287,6 +287,9 @@ export function initPopup(doc, chromeApi) {
 
     function startTask(granted) {
       if (chromeApi.runtime.lastError || !granted) {
+        if (settings.crawlMode) {
+          chromeApi.runtime.sendMessage({ action: 'cancel-armed-crawl', tabId }, () => {});
+        }
         starting = false;
         setRunning(false);
         addDebugLog('Site access was not granted');
@@ -313,6 +316,10 @@ export function initPopup(doc, chromeApi) {
             setStatus(`Error starting task: ${error}`, 'error');
             return;
           }
+          if (response?.alreadyStarted) {
+            refreshStatus();
+            return;
+          }
           if (response?.success) {
             return;
           }
@@ -329,7 +336,13 @@ export function initPopup(doc, chromeApi) {
     }
 
     if (settings.crawlMode) {
-      chromeApi.permissions.request({ origins: siteOrigins(startingUrl) }, startTask);
+      const origins = siteOrigins(startingUrl);
+      // The prompt can close this popup. Keep request() in the click handler.
+      chromeApi.runtime.sendMessage(
+        { action: 'arm-crawl', tabId, url: startingUrl, settings, origins },
+        () => {}
+      );
+      chromeApi.permissions.request({ origins }, startTask);
     } else {
       startTask(true);
     }

@@ -230,6 +230,137 @@ test('downloads the whole page as a PNG file', async () => {
   ext.assertClean();
 });
 
+// markerPage(800, 600) in the 1280x720 viewport: the image is the viewport, and
+// the colored squares sit at the corners of the 800x600 box, not of the image.
+async function expectShortPage(png, scale = 1) {
+  expect(pngHeader(png)).toMatchObject({ width: 1280 * scale, height: 720 * scale });
+  const names = Object.keys(CORNERS);
+  const inBox = ([x, y]) => [x < 0 ? 800 + x : x, y < 0 ? 600 + y : y];
+  const boxPoints = names.map((name) => inBox(CORNERS[name][0]));
+  // Just inside and outside the inner edges of two squares, and the empty page.
+  const edges = [
+    [[118, 60], CORNERS['top-left'][1], 'inside the top-left square'],
+    [[122, 60], [255, 255, 255], 'right of the top-left square'],
+    [[798, 598], CORNERS['bottom-right'][1], 'inside the bottom-right square'],
+    [[802, 598], [255, 255, 255], 'right of the bottom-right square'],
+    [[1270, 710], [255, 255, 255], 'the empty bottom-right of the viewport'],
+  ];
+  const points = [...boxPoints, ...edges.map(([point]) => point)];
+  const { pixels } = await samplePng(
+    png,
+    points.map((point) => point.map((v) => v * scale))
+  );
+  names.forEach((name, index) => expectColor(pixels[index], CORNERS[name][1], name));
+  edges.forEach(([, rgb, label], index) => expectColor(pixels[names.length + index], rgb, label));
+}
+
+test('a page that fits the viewport copies and downloads without the debugger', async () => {
+  await launch({ [`${ORIGIN}/short`]: markerPage(800, 600) });
+  const page = ext.context.pages()[0];
+  await page.goto(`${ORIGIN}/short`);
+  await clearClipboard();
+  await spyOnAttach();
+
+  await run('copy-full');
+  await expectShortPage(await readClipboardPng());
+
+  // The first toast is still showing here and must not be in the image.
+  await run('download-full');
+  await expectShortPage(await fs.readFile((await ext.waitForDownload()).path));
+
+  await clearClipboard();
+  // Chrome allows two captureVisibleTab calls per second; a third would fall
+  // back to the debugger.
+  await page.waitForTimeout(1_100);
+  await run('both-full');
+  await expectShortPage(await readClipboardPng());
+  await expectShortPage(await fs.readFile((await ext.waitForDownload()).path));
+
+  expect(await swGlobal('attachCalls'), 'the debugger never attaches').toBe(0);
+  expect(await badgeText()).toBe('');
+  ext.assertClean();
+});
+
+test('the 1x option scales a page that fits on a 2x screen, without the debugger', async () => {
+  await launch(
+    { [`${ORIGIN}/short`]: markerPage(800, 600) },
+    { args: ['--force-device-scale-factor=2'] }
+  );
+  const page = ext.context.pages()[0];
+  // Playwright's viewport emulation reports a ratio of 1; show the page the real one.
+  const session = await ext.context.newCDPSession(page);
+  await session.send('Emulation.setDeviceMetricsOverride', {
+    width: 1280,
+    height: 720,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+  await page.goto(`${ORIGIN}/short`);
+  expect(await page.evaluate(() => window.devicePixelRatio)).toBe(2);
+  await spyOnAttach();
+
+  await run('download-full');
+  await expectShortPage(await fs.readFile((await ext.waitForDownload()).path), 2);
+
+  await ext.sw.evaluate(() => chrome.storage.sync.set({ resolution: 'css' }));
+  await run('download-full');
+  await expectShortPage(await fs.readFile((await ext.waitForDownload()).path));
+
+  expect(await swGlobal('attachCalls'), 'the debugger never attaches').toBe(0);
+  ext.assertClean();
+});
+
+test('a page that fits falls back to the debugger in a background tab', async () => {
+  await launch({
+    [`${ORIGIN}/short`]: markerPage(800, 600),
+    [`${ORIGIN}/red`]: redPage(800, 600),
+  });
+  const page = ext.context.pages()[0];
+  await page.goto(`${ORIGIN}/short`);
+  const front = await ext.context.newPage();
+  await front.goto(`${ORIGIN}/red`);
+  await front.bringToFront();
+  await spyOnAttach();
+
+  await ext.sw.evaluate(async (url) => {
+    const tab = (await chrome.tabs.query({})).find((entry) => entry.url === url);
+    await globalThis.fullPageScreenshot.run('download-full', tab);
+  }, `${ORIGIN}/short`);
+
+  // The image shows the job's own tab, not the red tab in front.
+  await expectShortPage(await fs.readFile((await ext.waitForDownload()).path));
+  expect(await swGlobal('attachCalls')).toBe(1);
+  ext.assertClean();
+});
+
+test('a page that grows during the quick capture is captured again in full', async () => {
+  await launch({ [`${ORIGIN}/short`]: markerPage(800, 600) });
+  const page = ext.context.pages()[0];
+  await page.goto(`${ORIGIN}/short`);
+  await spyOnAttach();
+  await ext.sw.evaluate(() => {
+    const capture = chrome.tabs.captureVisibleTab.bind(chrome.tabs);
+    chrome.tabs.captureVisibleTab = async (windowId, options) => {
+      const image = await capture(windowId, options);
+      const [tab] = await chrome.tabs.query({ active: true, windowId });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          document.body.firstElementChild.style.height = '2000px';
+        },
+      });
+      return image;
+    };
+  });
+
+  await run('download-full');
+
+  const png = await fs.readFile((await ext.waitForDownload()).path);
+  expect(pngHeader(png)).toMatchObject({ width: 1280, height: 2000 });
+  expect(await swGlobal('attachCalls')).toBe(1);
+  ext.assertClean();
+});
+
 test('copies only the visible area', async () => {
   await launch({ [`${ORIGIN}/tall`]: markerPage(3000, 5000) });
   const page = ext.context.pages()[0];

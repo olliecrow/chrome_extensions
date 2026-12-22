@@ -81,6 +81,8 @@ export function createChromeMock() {
       download: mock.fn(() => Promise.resolve(123)),
     },
     permissions: {
+      onAdded: { addListener: mock.fn() },
+      contains: mock.fn(async () => false),
       request: mock.fn((_permissions, callback) => {
         callback(true);
       }),

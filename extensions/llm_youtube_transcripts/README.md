@@ -91,6 +91,7 @@ The manifest requests only these permissions.
 - `scripting`, to inject content script during extraction
 - `clipboardWrite`, to copy a transcript after a menu or shortcut command. The extension does not read the clipboard.
 - `contextMenus`, to power extension-icon and YouTube-page right click menu actions
+- `downloads`, to save exported Markdown files directly through Chrome without triggering per-tab multiple-download prompts
 
 Host permissions are limited to the YouTube hosts `youtube.com`, `www.youtube.com`, `m.youtube.com`, and `youtu.be`.
 The extension only starts extraction for supported video URLs on those hosts.
